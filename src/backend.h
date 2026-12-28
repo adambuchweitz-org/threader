@@ -11,16 +11,18 @@ class Backend : public QObject {
     Q_PROPERTY(bool busy READ busy NOTIFY busyChanged)
     Q_PROPERTY(QVariantMap lines MEMBER lines NOTIFY linesChanged)
     Q_PROPERTY(QVariantList rows READ rows NOTIFY rendered)
+    Q_PROPERTY(QColor background READ background NOTIFY rendered)
     Q_PROPERTY(QSize dimensions READ dimensions NOTIFY rendered)
 public:
     QVariantList rows() const;
+    QColor background() const { return current.background; }
     QSize dimensions() const { return current.image.isNull() ? QSize(0,0) : current.image.size(); }
     explicit Backend(QString folder = {});
     QVariantList recent() const { return shots; }
     bool busy() const { return working || rendering; }
     Q_INVOKABLE void refresh();
     Q_INVOKABLE void arrange(const QList<QUrl> &urls, bool crop, bool merge);
-    Q_INVOKABLE void output(bool save);
+    Q_INVOKABLE void output(bool save, int index, QColor accent);
 signals:
     void linesChanged();
     void rendered();

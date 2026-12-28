@@ -198,10 +198,27 @@ private slots:
         QVERIFY(!compose({urls[4], urls[2]}, true).error.isEmpty());
     }
 
+    void matchingBlackCardsHaveVisibleEdges() {
+        QTemporaryDir dir;
+        const auto path = dir.filePath("dark.png");
+        for (const QColor paper : {QColor(Qt::black), QColor("#101214")}) {
+            QImage shot(100,60,QImage::Format_RGB32);
+            shot.fill(paper);
+            QVERIFY(shot.save(path));
+            const auto result = compose({QUrl::fromLocalFile(path)},false);
+            QCOMPARE(result.rows.size(),1);
+            const QRect card = result.rows.first();
+            const int y = card.center().y();
+            QCOMPARE(result.image.pixelColor(0,y),paper);
+            QCOMPARE(result.image.pixelColor(card.left(),y),paper);
+            QVERIFY(result.image.pixelColor(card.left()-2,y).lightness() > paper.lightness());
+        }
+    }
+
     void cropKeepsTextAligned() {
         QTemporaryDir dir;
         for (bool dark : {false,true}) {
-            const QColor paper = dark ? Qt::black : Qt::white;
+            const QColor paper = dark ? QColor("#18212b") : QColor(Qt::white);
             const QColor ink = dark ? Qt::white : Qt::black;
             QImage a(140,80,QImage::Format_RGB32);
             a.fill(paper);
@@ -209,7 +226,7 @@ private slots:
             painter.fillRect(17,20,70,12,ink);
             painter.end();
             QImage b(100,60,QImage::Format_RGB32);
-            b.fill(dark ? QColor(3,3,3) : QColor(252,252,252));
+            b.fill(dark ? QColor(27,36,46) : QColor(252,252,252));
             b.setPixelColor(9,0,ink);
             b.setPixelColor(39,7,dark ? QColor(15,15,15) : QColor(240,240,240));
             QVERIFY(a.save(dir.filePath("a.png")));
@@ -224,29 +241,76 @@ private slots:
             QCOMPARE(result.image.pixelColor(52,52),ink);
             QCOMPARE(result.image.pixelColor(121,63),ink);
             QCOMPARE(result.image.pixelColor(52,136),ink);
-            QCOMPARE(result.image.pixelColor(53,137),paper);
+            QCOMPARE(result.image.pixelColor(53,137),b.pixelColor(10,1));
             QCOMPARE(result.image.pixelColor(82,143),b.pixelColor(39,7));
             QCOMPARE(result.rows[1].top()-result.rows[0].bottom()-1,32);
-            QCOMPARE(result.image.pixelColor(0,0), QColor("#eef3f9"));
+            QCOMPARE(result.image.pixelColor(0,0), paper);
             QCOMPARE(result.image.pixelColor(87,32),paper);
-            const QColor canvas("#eef3f9");
+            const QColor canvas = paper;
             for (const auto &card : result.rows) {
                 QCOMPARE(card.left(),32);
                 QCOMPARE(result.image.width()-card.right()-1,32);
                 QCOMPARE(result.image.pixelColor(0,card.center().y()), canvas);
                 QVERIFY(result.image.pixelColor(card.left()-2,card.center().y()).lightness() < canvas.lightness());
                 QVERIFY(result.image.pixelColor(card.right()+2,card.center().y()).lightness() < canvas.lightness());
+                QVERIFY(result.image.pixelColor(card.left()+25,card.top()-3).lightness() < canvas.lightness());
                 QVERIFY(result.image.pixelColor(card.left()+25,card.bottom()+3).lightness() < canvas.lightness());
             }
             QCOMPARE(result.rows.first().top(),32);
             QCOMPARE(result.image.height()-result.rows.last().bottom()-1,32);
             QCOMPARE(result.image.pixelColor(87,result.image.height()-1),canvas);
             for (int y = 84; y < 116; ++y) {
-                QCOMPARE(result.image.pixelColor(87,y),QColor("#344260"));
-                QCOMPARE(result.image.pixelColor(10,y),QColor("#eef3f9"));
+                QCOMPARE(result.image.pixelColor(87,y),QColor(dark ? "#b1b9c6" : "#344260"));
+                QCOMPARE(result.image.pixelColor(10,y),paper);
             }
+            QCOMPARE(result.highlighted(0, Qt::green).pixelColor(87,84), QColor(Qt::green));
+            QCOMPARE(result.highlighted(1, Qt::green).pixelColor(87,115), QColor(Qt::green));
+            QVERIFY(result.image.pixelColor(87,84) != QColor(Qt::green));
             QCOMPARE(compose(urls,false).image.size(), QSize(244,316));
         }
+    }
+
+    void mixedWindowBackgrounds() {
+        QTemporaryDir dir;
+        QImage shot(160,100,QImage::Format_RGB32);
+        const QColor mint("#bdf5d6");
+        shot.fill(mint);
+        QVERIFY(shot.save(dir.filePath("mint.png")));
+        const QColor cream("#f3f0e8");
+        shot.fill(cream);
+        QPainter painter(&shot);
+        painter.fillRect(0,0,160,1,Qt::green);
+        painter.fillRect(159,0,1,100,Qt::black);
+        for (int x : {0,156})
+            for (int y : {0,96}) painter.fillRect(x,y,4,4,Qt::black);
+        painter.fillRect(4,4,8,8,Qt::red);
+        painter.end();
+        shot.setPixelColor(5,5,Qt::black);
+        shot.setPixelColor(80,1,Qt::black);
+        QVERIFY(shot.save(dir.filePath("cream.png")));
+        const QList<QUrl> urls{QUrl::fromLocalFile(dir.filePath("mint.png")),
+                               QUrl::fromLocalFile(dir.filePath("cream.png"))};
+        const auto creamOnly = compose({urls.last()},true);
+        QCOMPARE(creamOnly.background,cream);
+        QCOMPARE(creamOnly.image.pixelColor(0,0),cream);
+        QCOMPARE(compose({urls.last(),urls.first()},true).background,mint);
+        const auto result = compose(urls,true);
+        const auto origin = result.rows.last().topLeft()+QPoint(20,20);
+        for (QPoint offset : {QPoint(-5,50), QPoint(0,0), QPoint(3,3), QPoint(1,98), QPoint(80,0)})
+            QCOMPARE(result.image.pixelColor(origin+offset),cream);
+        for (QPoint offset : {QPoint(5,5), QPoint(80,1), QPoint(159,50)})
+            QCOMPARE(result.image.pixelColor(origin+offset),QColor(Qt::black));
+        QCOMPARE(result.image.pixelColor(origin+QPoint(4,4)),QColor(Qt::red));
+
+        const auto uncropped = compose(urls,false);
+        const QRect frame(uncropped.rows.last().topLeft()+QPoint(20,20),shot.size());
+        QCOMPARE(uncropped.image.copy(frame).convertToFormat(shot.format()),shot);
+
+        QImage transparent(160,100,QImage::Format_ARGB32);
+        transparent.fill(Qt::transparent);
+        QVERIFY(transparent.save(dir.filePath("transparent.png")));
+        const auto clear = QUrl::fromLocalFile(dir.filePath("transparent.png"));
+        QCOMPARE(compose({clear},true).background,QColor("#eef3f9"));
     }
 
     void onlyMergeMatchingRows() {
@@ -525,6 +589,17 @@ private slots:
         QTest::keyClick(window, Qt::Key_C, Qt::ControlModifier);
         QTRY_COMPARE(done.size(), 1);
         QCOMPARE(QGuiApplication::clipboard()->image().pixelColor(52,52), QColor(Qt::blue));
+
+        QCOMPARE(QGuiApplication::clipboard()->image().pixelColor(100,31), window->property("accent").value<QColor>());
+
+        auto *canvas = item(window->contentItem(), "preview");
+        QVERIFY(canvas);
+        QTest::mouseClick(window, Qt::LeftButton, {}, canvas->mapToScene(QPointF(20,40)).toPoint());
+        QCOMPARE(window->property("activeIndex").toInt(), -1);
+        QCOMPARE(backend.rows().size(), 1);
+        QTest::keyClick(window, Qt::Key_C, Qt::ControlModifier);
+        QTRY_COMPARE(done.size(), 2);
+        QCOMPARE(QGuiApplication::clipboard()->image(), backend.rows().first().toMap()["image"].value<QImage>());
 
         shot.fill(Qt::red);
         QVERIFY(shot.save(dir.filePath("second.png")));

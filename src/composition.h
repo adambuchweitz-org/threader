@@ -7,6 +7,8 @@ struct Composition {
     QImage image;
     QList<QRect> rows;
     QString error;
+    QColor background = {};
+    QImage highlighted(int index, QColor accent) const;
 };
 
 Composition compose(const QList<QUrl> &urls, bool crop, bool merge = false);

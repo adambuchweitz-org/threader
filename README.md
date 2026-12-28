@@ -6,7 +6,7 @@ The gallery shows the ten most recently modified PNG, JPEG or WebP files. On Lin
 
 Hold the right mouse button on a thumbnail to inspect it. Click a selection again to remove it. Use Reverse if you selected the newest first.
 
-On Omarchy, the editor follows live theme changes. Other desktops use the original light palette. The theme does not change the exported image.
+On Omarchy, the editor follows live theme changes. Other desktops use the original light palette. The active card uses the theme accent in the preview and export. Click the canvas background to clear the outline and keep all cards.
 
 The sidebar estimates line counts from horizontal bands of contrasting pixels. Where that fails, it shows the screenshot height. Drag a card or its dotted handle to reorder captures. Nearby cards slide aside as you move. Hold near the top or bottom to scroll. Press Escape to cancel, or select a card and use the arrows. The zoom controls only affect the preview.
 
@@ -14,7 +14,7 @@ Merge overlaps checks the bottom of each screenshot against the top of the next.
 
 Auto crop samples the edges of each screenshot and trims blank space around visible content. It runs locally without OCR or a model. Screenshots with varied edges keep their full frame. Turn off Auto crop to keep all original borders.
 
-Threader left-aligns the results at their original scale, pads them to the widest block and leaves 20 px around the content inside each card. Saved PNGs and clipboard images have rounded cards with soft shadows on a light blue canvas. The 32 px outer margin matches the gaps between cards, each crossed by a centered vertical connector. The most common background fills each card. Auto crop harmonizes similar background colors and preserves contrasting ones for readability.
+Threader left-aligns the results at their original scale, pads them to the widest block and leaves 20 px around the content inside each card. Saved PNGs and clipboard images have rounded cards with soft shadows on a canvas matching the most common uniform screenshot background. The active card keeps its accent outline above the connector. The 32 px outer margin matches the gaps between cards, each crossed by a centered vertical connector. Each card uses its own screenshot’s sampled edge color for padding.
 
 The input total and output canvas each have a 100 megapixel limit. Export uses 8-bit RGBA. Files stay local. The selection lasts until you close the window.
 

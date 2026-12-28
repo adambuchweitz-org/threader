@@ -133,10 +133,10 @@ void Backend::arrange(const QList<QUrl> &urls, bool autoCrop, bool mergeRows) {
     job->setFuture(QtConcurrent::run(compose, urls, autoCrop, mergeRows));
 }
 
-void Backend::output(bool save) {
+void Backend::output(bool save, int index, QColor accent) {
     if (busy() || current.image.isNull()) return;
     if (!save) {
-        QGuiApplication::clipboard()->setImage(current.image);
+        QGuiApplication::clipboard()->setImage(current.highlighted(index, accent));
         emit message(tr("Image copied"));
         return;
     }
@@ -150,7 +150,8 @@ void Backend::output(bool save) {
         emit message(job->result());
         job->deleteLater();
     });
-    job->setFuture(QtConcurrent::run([image = current.image]() {
+    job->setFuture(QtConcurrent::run([composition = current, index, accent]() {
+        const auto image = composition.highlighted(index, accent);
         QDir dir(pictures() + "/Threads");
         const QString path = dir.filePath(QDateTime::currentDateTime().toString("'Thread-'yyyyMMdd-HHmmss-zzz'.png'"));
         QSaveFile file(path);

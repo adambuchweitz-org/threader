@@ -76,7 +76,7 @@ ApplicationWindow {
         list.splice(i+delta, 0, list.splice(i,1)[0])
         change(list)
     }
-    function output(save) { if (!preview.reordering) backend.output(save) }
+    function output(save) { if (!preview.reordering) backend.output(save, activeIndex, accent) }
     Shortcut { sequence: "Ctrl+C"; onActivated: win.output(false) }
     Shortcut { sequence: "Ctrl+S"; onActivated: win.output(true) }
     Shortcut { sequence: "Space"; onActivated: win.output(false) }
@@ -165,7 +165,7 @@ ApplicationWindow {
         onToggled: win.arrange()
         contentItem: Row {
             spacing: 18
-            Label { id: label; text: toggle.text; anchors.verticalCenter: parent.verticalCenter; font.pixelSize: 14 }
+            Label { id: label; color: board.foreground; text: toggle.text; anchors.verticalCenter: parent.verticalCenter; font.pixelSize: 14 }
             Rectangle {
                 anchors.verticalCenter: parent.verticalCenter
                 width: 35; height: 21; radius: 11
@@ -306,11 +306,14 @@ ApplicationWindow {
         Rectangle {
             id: board
             anchors { left: sidebar.right; right: parent.right; top: toolbar.bottom; topMargin: 1; bottom: parent.bottom }
-            color: win.canvasColor
+            color: win.totalHeight > 0 ? backend.background : win.canvasColor
+            readonly property bool dark: (11*color.r + 16*color.g + 5*color.b) < 16
+            readonly property color foreground: dark ? "#f1f4fa" : "#172235"
+            readonly property color secondary: dark ? "#b1b9c6" : "#344260"
             readonly property bool wrapped: actions.width + options.width + 65 > width
             Canvas {
                 anchors.fill: parent
-                property color dotColor: win.dots
+                property color dotColor: win.totalHeight > 0 ? win.alpha(board.foreground, 0.12) : win.dots
                 onDotColorChanged: requestPaint()
                 onPaint: {
                     const ctx = getContext("2d")
@@ -321,17 +324,22 @@ ApplicationWindow {
                             ctx.fillRect(x,y,1.2,1.2)
                 }
             }
+            MouseArea {
+                anchors.fill: parent
+                onClicked: win.activate(-1)
+            }
             Row {
                 id: actions
                 x: 24; y: 16; spacing: 12
                 Label {
                     anchors.verticalCenter: parent.verticalCenter
+                    color: board.foreground
                     text: qsTr("%1 selected").arg(win.selected.length)
                     font.pixelSize: 16; font.bold: true
                 }
-                Action { text: qsTr("Clear"); tint: win.muted; font.weight: Font.Medium; enabled: win.selected.length > 0; onClicked: win.change([]) }
+                Action { text: qsTr("Clear"); tint: board.secondary; font.weight: Font.Medium; enabled: win.selected.length > 0; onClicked: win.change([]) }
                 Action {
-                    text: qsTr("Reverse"); symbol: "arrow-down-up"; glyph: 17; font.weight: Font.Medium
+                    text: qsTr("Reverse"); tint: board.secondary; symbol: "arrow-down-up"; glyph: 17; font.weight: Font.Medium
                     enabled: win.selected.length > 1; onClicked: win.change(win.selected.slice().reverse())
                 }
             }
@@ -349,11 +357,12 @@ ApplicationWindow {
                 clip: true
                 boundsBehavior: Flickable.StopAtBounds
                 property real zoom: 0
-                readonly property real gap: Math.max(10,Math.min(20,(height-10-18*strips.count)/Math.max(1,strips.count-1)))
+                readonly property real padding: 12
+                readonly property real gap: Math.max(10,Math.min(20,(height-2*padding-18*strips.count)/Math.max(1,strips.count-1)))
                 // Keep the drag handle usable even at low zoom.
                 readonly property real fit: {
                     const rows = backend.rows
-                    const available = height-10-gap*Math.max(0,rows.length-1)
+                    const available = height-2*padding-gap*Math.max(0,rows.length-1)
                     let high = Math.min(1,(width-180)/Math.max(1,cardWidth))
                     if (rows.length*18 > available)
                         return Math.min(high,18/Math.max(1,...rows.map(r => r.slice.height)))
@@ -370,7 +379,7 @@ ApplicationWindow {
                 readonly property real cardWidth: backend.rows[0]?.slice.width ?? 0
                 readonly property real paperWidth: Math.max(1,cardWidth*ratio)
                 contentWidth: Math.max(width,paperWidth+180)
-                contentHeight: Math.max(height,stack.height+10)
+                contentHeight: Math.max(height,stack.height+2*padding)
                 ScrollBar.vertical: ScrollBar {}
                 ScrollBar.horizontal: ScrollBar {}
                 function resizeView(factor) {
@@ -449,6 +458,11 @@ ApplicationWindow {
                     target: backend
                     function onRendered() { preview.resetDrag() }
                 }
+                MouseArea {
+                    width: preview.contentWidth
+                    height: preview.contentHeight
+                    onClicked: win.activate(-1)
+                }
                 component PickUp: MouseArea {
                     id: handle
                     required property int sourceIndex
@@ -488,7 +502,7 @@ ApplicationWindow {
                     id: stack
                     width: preview.paperWidth
                     x: (preview.contentWidth-width)/2
-                    y: Math.max(5,(preview.height-height)/2)
+                    y: Math.max(preview.padding,(preview.height-height)/2)
                     spacing: preview.gap
                     Repeater {
                         id: strips
@@ -511,7 +525,7 @@ ApplicationWindow {
                                 if (!lifted) return shift*(source.height+stack.spacing)
                                 return target.y-y+(shift>0 ? target.height-height : 0)
                             }
-                            z: lifted ? 5 : 1
+                            z: lifted ? 5 : row.current ? 2 : 1
                             Rectangle {
                                 visible: slot.index > 0 && !preview.reordering
                                 width: Math.max(2,Math.min(5,stack.width/112))
@@ -522,7 +536,7 @@ ApplicationWindow {
                                 height: stack.spacing+previousInset+slot.inset+1
                                 y: -stack.spacing-previousInset-0.5
                                 anchors.horizontalCenter: parent.horizontalCenter
-                                color: win.themed ? win.muted : "#344260"
+                                color: board.secondary
                             }
                             Rectangle {
                                 visible: slot.lifted && !preview.settling
@@ -546,15 +560,16 @@ ApplicationWindow {
                                 scale: held ? 1.025 : 1
                                 Behavior on scale { NumberAnimation { duration: 110; easing.type: Easing.OutCubic } }
                                 Repeater {
-                                    model: 5
+                                    model: 10
                                     Rectangle {
                                         required property int index
-                                        readonly property real spread: (index+1)*(row.held ? 2.4 : 1)
-                                        x: -spread; y: spread*0.15
-                                        width: row.width+spread*2; height: row.height+spread*1.5
+                                        readonly property real spread: (index+1)*(row.held ? 1.6 : 1)
+                                        x: -spread; y: -spread*0.8
+                                        width: row.width+spread*2; height: row.height+spread*2
                                         radius: row.corner+spread
-                                        color: win.themed ? Qt.rgba(0,0,0,row.held ? 0.06 : 0.03)
-                                                          : row.held ? "#0c10213c" : "#0610213c"
+                                        color: Math.max(board.color.r,board.color.g,board.color.b) < 24/255
+                                            ? Qt.rgba(1,1,1,row.held ? 5/255 : 3/255)
+                                            : Qt.rgba(0,0,0,row.held ? 0.075 : board.dark ? 0.055 : 0.035)
                                     }
                                 }
                                 ThreadSlice {
@@ -579,7 +594,7 @@ ApplicationWindow {
                                 Item {
                                     x: -42; width: 28; height: Math.min(32,row.height+stack.spacing)
                                     anchors.verticalCenter: parent.verticalCenter
-                                    Action { anchors.centerIn: parent; symbol: "grip-vertical"; glyph: 16; tint: win.muted; width: 20; height: 20; focusPolicy: Qt.NoFocus }
+                                    Action { anchors.centerIn: parent; symbol: "grip-vertical"; glyph: 16; tint: board.secondary; width: 20; height: 20; focusPolicy: Qt.NoFocus }
                                     PickUp { objectName: "drag"+row.index; sourceIndex: row.index; anchors.fill: parent }
                                 }
                                 Rectangle {
