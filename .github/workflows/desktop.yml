@@ -9,6 +9,9 @@ on:
 permissions:
   contents: read
 
+env:
+  BLOOD_VERSION: "0.0.26"
+
 jobs:
   build:
     strategy:
@@ -19,33 +22,41 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v5
-      - name: Install Ubuntu Qt and QML modules
+      - name: Install Ubuntu build packages
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y qt6-base-dev qt6-declarative-dev qt6-svg-dev \
-            qt6-image-formats-plugins qt6-wayland qml6-module-qtquick qml6-module-qtquick-window \
-            qml6-module-qtquick-controls qml6-module-qtquick-templates qml6-module-qtquick-layouts \
-            qml6-module-qtqml-workerscript qml6-module-qtquick-shapes
-      - uses: jurplel/install-qt-action@v4
-        if: runner.os != 'Linux'
-        with:
-          version: '6.8.3'
-          modules: qtimageformats
-          cache: true
-      - name: Build
-        shell: bash
+          sudo apt-get install -y clang-19 lld-19 unzip \
+            libwayland-dev libxkbcommon-dev libxcb1-dev libxcb-randr0-dev \
+            libharfbuzz-dev libfontconfig1-dev libfreetype-dev \
+            libvulkan1 mesa-vulkan-drivers
+          echo "BLOOD_CC=$(bin/wgpu-native clang-19)" >> "$GITHUB_ENV"
+      - name: Install Blood
+        if: runner.os != 'Windows'
         run: |
-          args=()
-          if [[ "$RUNNER_OS" == macOS ]]; then args+=("-DCMAKE_OSX_ARCHITECTURES=arm64;x86_64"); fi
-          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release "${args[@]}"
-          cmake --build build --config Release --parallel
+          curl -fsSL "https://raw.githubusercontent.com/anomalyco/blood/v${BLOOD_VERSION}/tools/install/install.sh" -o "$RUNNER_TEMP/install-blood.sh"
+          sh "$RUNNER_TEMP/install-blood.sh" --version "$BLOOD_VERSION" --root "$HOME/.blood"
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+      - uses: ilammy/msvc-dev-cmd@v1
+        if: runner.os == 'Windows'
+      - name: Install Blood on Windows
+        if: runner.os == 'Windows'
+        run: |
+          Invoke-WebRequest -Uri "https://raw.githubusercontent.com/anomalyco/blood/v$env:BLOOD_VERSION/tools/install/install.ps1" -OutFile "$env:RUNNER_TEMP\install-blood.ps1"
+          pwsh -NoProfile -File "$env:RUNNER_TEMP\install-blood.ps1" -Version $env:BLOOD_VERSION
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          Join-Path $env:LOCALAPPDATA 'Programs\Blood\bin' | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+      - name: Check
+        run: blood check
       - name: Test
-        run: ctest --test-dir build -C Release --output-on-failure --no-tests=error
+        run: blood test
+      - name: Lint
+        run: blood lint
       - name: Package Ubuntu
         if: runner.os == 'Linux'
         run: |
-          cmake --install build --prefix stage/usr
+          bin/build
+          bin/install stage/usr
           python3 bin/smoke.py stage/usr/bin/threader
           mkdir -p stage/DEBIAN dist
           if [[ "${GITHUB_REF_TYPE}" == tag && "${GITHUB_REF_NAME}" == v* ]]; then
@@ -59,34 +70,62 @@ jobs:
           Architecture: amd64
           Maintainer: Adam Buchweitz <adambuchweitz@users.noreply.github.com>
           Description: Stitch recent screenshots into a single image
-          Depends: libqt6quickcontrols2-6, libqt6svg6, qt6-qpa-plugins, qt6-image-formats-plugins, qt6-wayland, qml6-module-qtquick, qml6-module-qtquick-window, qml6-module-qtquick-controls, qml6-module-qtquick-templates, qml6-module-qtquick-layouts, qml6-module-qtqml-workerscript, qml6-module-qtquick-shapes
+          Depends: libc6, libgcc-s1, libwayland-client0, libxkbcommon0, libxcb1, libxcb-randr0, libharfbuzz0b, libfontconfig1, libfreetype6, libvulkan1, mesa-vulkan-drivers, wl-clipboard | xclip
           END
           dpkg-deb --root-owner-group --build stage dist/Threader-ubuntu-amd64.deb
       - name: Package universal Mac app
         if: runner.os == 'macOS'
         run: |
-          cmake --install build --prefix stage
-          lipo stage/Threader.app/Contents/MacOS/Threader -verify_arch arm64 x86_64
-          # Qt includes optional SQL drivers linked to databases absent on user machines.
-          mv "$QT_ROOT_DIR/plugins/sqldrivers" "$RUNNER_TEMP/sqldrivers"
-          macdeployqt stage/Threader.app -qmldir=src -always-overwrite -codesign=-
+          app=stage/Threader.app/Contents
+          mkdir -p build "$app/MacOS" "$app/Resources/Licenses" dist
+          export MACOSX_DEPLOYMENT_TARGET=15.0
+          blood build --target aarch64-apple-darwin -o build/threader-arm64
+          blood build --target x86_64-apple-darwin -o build/threader-x86_64
+          lipo -create -output "$app/MacOS/Threader" build/threader-arm64 build/threader-x86_64
+          lipo "$app/MacOS/Threader" -verify_arch arm64 x86_64
+          cp -R share/threader.svg share/fonts "$app/Resources/"
+          cp LICENSE README.md licenses/* "$app/Resources/Licenses/"
+          if [[ "${GITHUB_REF_TYPE}" == tag && "${GITHUB_REF_NAME}" == v* ]]; then
+            app_version="${GITHUB_REF_NAME#v}"
+          else
+            app_version="0.1.0"
+          fi
+          cat > "$app/Info.plist" <<END
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>CFBundleDevelopmentRegion</key><string>en</string>
+            <key>CFBundleExecutable</key><string>Threader</string>
+            <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
+            <key>CFBundlePackageType</key><string>APPL</string>
+            <key>CFBundleName</key><string>Threader</string>
+            <key>CFBundleIdentifier</key><string>com.adambuchweitz.threader</string>
+            <key>CFBundleShortVersionString</key><string>${app_version}</string>
+            <key>CFBundleVersion</key><string>${GITHUB_RUN_NUMBER}</string>
+            <key>LSMinimumSystemVersion</key><string>15.0</string>
+            <key>NSHighResolutionCapable</key><true/>
+          </dict>
+          </plist>
+          END
+          plutil -lint -s "$app/Info.plist"
+          codesign --force --sign - --identifier com.adambuchweitz.threader stage/Threader.app
           codesign --verify --deep --strict stage/Threader.app
-          python3 bin/smoke.py stage/Threader.app/Contents/MacOS/Threader
-          mkdir dist
+          python3 bin/smoke.py "$app/MacOS/Threader"
           ditto -c -k --keepParent stage/Threader.app dist/Threader-macOS-universal.zip
       - name: Package Windows app
         if: runner.os == 'Windows'
+        env:
+          # The runner has no graphics card, so Direct3D draws in software.
+          BLOOD_UI_FORCE_WARP: "1"
         run: |
-          cmake --install build --config Release --prefix stage
+          New-Item -ItemType Directory stage/share, stage/Licenses, dist | Out-Null
+          blood build -o stage/threader.exe
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          windeployqt --release --qmldir src --no-compiler-runtime --no-opengl-sw --no-translations stage/threader.exe
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          foreach ($file in 'msvcp140.dll', 'vcruntime140.dll', 'imageformats/qwebp.dll') {
-            if (!(Test-Path "stage/$file")) { throw "Missing $file" }
-          }
+          Copy-Item share/threader.svg, share/fonts stage/share -Recurse
+          Copy-Item LICENSE, README.md, licenses/* stage/Licenses
           python bin/smoke.py stage/threader.exe
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          New-Item -ItemType Directory dist
           Compress-Archive -Path stage/* -DestinationPath dist/Threader-Windows-x64.zip
       - uses: actions/upload-artifact@v6
         with:
@@ -100,20 +139,28 @@ jobs:
       image: archlinux:base-devel
     timeout-minutes: 30
     steps:
+      - name: Install Arch build packages
+        run: |
+          pacman -Syu --noconfirm git curl unzip python clang lld \
+            wayland libxkbcommon libxcb harfbuzz fontconfig freetype2 \
+            vulkan-icd-loader vulkan-swrast hicolor-icon-theme wl-clipboard ttf-dejavu
       - uses: actions/checkout@v5
-      - name: Install Arch build and Qt packages
+      - name: Install Blood and wgpu-native
         run: |
-          pacman -Syu --noconfirm cmake hicolor-icon-theme python \
-            qt6-base qt6-declarative qt6-imageformats qt6-svg qt6-wayland
-      - name: Build
-        run: |
-          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
-          cmake --build build --parallel
+          curl -fsSL "https://raw.githubusercontent.com/anomalyco/blood/v${BLOOD_VERSION}/tools/install/install.sh" -o /tmp/install-blood.sh
+          sh /tmp/install-blood.sh --version "$BLOOD_VERSION" --root "$HOME/.blood"
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+          echo "BLOOD_CC=$(bin/wgpu-native)" >> "$GITHUB_ENV"
+      - name: Check
+        run: blood check
       - name: Test
-        run: ctest --test-dir build --output-on-failure --no-tests=error
+        run: blood test
+      - name: Lint
+        run: blood lint
       - name: Package Arch Linux
         shell: bash
         run: |
+          bin/build
           if [[ "${GITHUB_REF_TYPE}" == tag && "${GITHUB_REF_NAME}" == v* ]]; then
             pkg_version="${GITHUB_REF_NAME#v}"
             pkg_version="${pkg_version//-/.}"
@@ -131,13 +178,14 @@ jobs:
           url='https://github.com/adambuchweitz-org/threader'
           license=('MIT')
           options=('docs' '!debug')
-          depends=('hicolor-icon-theme' 'qt6-base' 'qt6-declarative' 'qt6-imageformats' 'qt6-svg' 'qt6-wayland')
+          depends=('hicolor-icon-theme' 'wayland' 'libxkbcommon' 'libxcb' 'harfbuzz' 'fontconfig' 'freetype2' 'vulkan-icd-loader' 'vulkan-driver' 'ttf-font' 'wl-clipboard')
+          optdepends=('xclip: copy the image on X11')
 
           package() {
-            DESTDIR="\$pkgdir" cmake --install "${PWD}/build" --prefix /usr
+            "${PWD}/bin/install" "\$pkgdir/usr"
           }
           END
-          chown -R builder:builder build pkgbuild
+          chown -R builder:builder pkgbuild
           su - builder -c "cd '${PWD}/pkgbuild' && PKGEXT='.pkg.tar.zst' makepkg -f --noconfirm"
           cp "pkgbuild/threader-${pkg_version}-1-x86_64.pkg.tar.zst" dist/Threader-arch-x86_64.pkg.tar.zst
           sed -i '/^NoExtract/d' /etc/pacman.conf
@@ -167,7 +215,4 @@ jobs:
       - name: Publish all desktop packages
         env:
           GH_TOKEN: ${{ github.token }}
-        run: |
-          awk '/^## Qt and corresponding source$/ { copy=1 } /^## Licensing$/ { exit } copy' README.md > qt-notes.md
-          test "$(grep -c 'https://download.qt.io/' qt-notes.md)" -eq 4
-          gh release create "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" --verify-tag --notes-file qt-notes.md --generate-notes
+        run: gh release create "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes

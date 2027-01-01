@@ -1,0 +1,305 @@
+namespace threader
+
+/// A texture on the GPU and the pixel size it was uploaded at.
+@derive(Copy, Eq)
+pub struct Picture {
+    pub id: ui.ImageId
+    pub w: u32
+    pub h: u32
+}
+
+@derive(Copy, Eq, Hash)
+pub enum Icon {
+    ArrowDown
+    ArrowDownUp
+    ArrowUp
+    Copy
+    Download
+    GripVertical
+    Keyboard
+    Minus
+    Plus
+    Redo
+    Refresh
+    Scan
+    Undo
+}
+
+/// An icon in one color. Icons are rasterized per tint, since images cannot be tinted.
+@derive(Copy, Eq, Hash)
+pub struct Glyph {
+    pub icon: Icon
+    pub tint: Rgb
+}
+
+/// The font face slots text is drawn with: Geist when its files were found,
+/// else the system's faces.
+@derive(Copy, Eq)
+pub struct Faces {
+    pub regular: u8
+    pub medium: u8
+    pub semibold: u8
+    pub bold: u8
+    pub mono: u8
+    pub mono_medium: u8
+}
+
+/// The stitched image as the window shows it: its size and one texture per card.
+/// The pixels themselves stay with the worker that made them.
+pub struct Thread {
+    pub paths: Vec<str>
+    pub options: Options
+    pub w: u32
+    pub h: u32
+    pub background: Rgb
+    pub rows: Vec<Rect>
+    pub cards: Vec<Picture>
+}
+
+/// The preview pane as last laid out, in window points, and how far it is scrolled.
+@derive(Copy, Eq)
+pub struct Pane {
+    pub x: f64
+    pub y: f64
+    pub w: f64
+    pub h: f64
+    pub scroll: f64
+}
+
+/// A card that is pressed but has not moved far enough to be a drag.
+/// The point is in pane coordinates.
+@derive(Copy, Eq)
+pub struct Press {
+    pub index: u64
+    pub x: f64
+    pub y: f64
+    pub scroll: f64
+}
+
+/// Slow work, done off the window's thread.
+pub enum Job {
+    /// Read one screenshot for the gallery: its line count and a thumbnail.
+    Scan { path: str }
+    /// Read one screenshot at full size for the inspect overlay.
+    Inspect { path: str }
+    Compose { paths: Vec<str>, options: Options }
+    /// Encode the current composition as a PNG for the clipboard.
+    Copy { index: Option<u64>, accent: Rgb }
+    /// Write the current composition to the Threads folder.
+    Save { index: Option<u64>, accent: Rgb }
+}
+
+/// A finished composition: what `Thread` keeps, and each card's pixels to upload.
+pub struct Composed {
+    pub w: u32
+    pub h: u32
+    pub background: Rgb
+    pub rows: Vec<Rect>
+    pub cards: Vec<image.Image>
+}
+
+pub enum Reply {
+    /// `thumb` is `.None` when the file could not be read.
+    Scanned { path: str, lines: u64, thumb: Option<image.Image> }
+    Inspected { path: str, picture: Option<image.Image> }
+    Composed { paths: Vec<str>, options: Options, composed: Option<Composed>, error: Option<ComposeError> }
+    /// `.None` when there was nothing to encode or encoding failed.
+    Encoded { png: Option<Vec<u8>> }
+    Saved { path: str, ok: bool }
+}
+
+/// Where an uploaded image belongs once it is a texture.
+pub enum Target {
+    Thumb { path: str }
+    Inspect { path: str }
+    Card { index: u64 }
+}
+
+pub struct Upload {
+    pub target: Target
+    pub image: image.Image
+}
+
+pub enum Msg {
+    /// Add or remove the gallery's shot `index` (also the digit keys).
+    Toggle { index: u64 }
+    /// Outline card `index`, or none.
+    Activate { index: Option<u64> }
+    Move { index: u64, delta: i64 }
+    Clear
+    Reverse
+    Undo
+    Redo
+    FlipCrop
+    FlipMerge
+    Copy
+    Save
+    /// Multiply the zoom by `factor`; 0 returns to fit.
+    Zoom { factor: f64 }
+    Refresh
+    Help
+    CloseHelp
+    Escape
+    Quit
+    Inspect { path: str }
+    InspectEnd
+    /// A card was pressed. Points are in pane coordinates.
+    Press { index: u64, x: f64, y: f64 }
+    Drag { x: f64, y: f64 }
+    Release
+    DragCancel
+    /// The released cards have finished gliding.
+    Settle
+    /// Scroll while a dragged card is held near the top or bottom.
+    DragTick
+    NoticeDue { seq: u64 }
+    /// Look for finished jobs. Handled by the engine, never by `update`.
+    Poll
+    /// Look for a changed folder, theme or language. Handled by the engine.
+    Watch
+    Shots { shots: Vec<Shot> }
+    Looked { look: Look }
+    Spoke { words: Catalog, rtl: bool }
+    Reply { reply: Reply }
+    Copied { ok: bool }
+}
+
+pub struct State {
+    pub look: Look
+    pub faces: Faces
+    pub words: Catalog
+    pub rtl: bool
+    /// Show ⌘ instead of Ctrl in the shortcut list.
+    pub mac: bool
+    pub folder: str
+    pub logo: Option<Picture>
+    pub glyphs: Map<Glyph, Picture>
+
+    pub shots: Vec<Shot>
+    /// Estimated text lines per shot path; absent or 0 means unknown.
+    pub lines: Map<str, u64>
+    pub thumbs: Map<str, Picture>
+    /// Each scanned path's modification time, to rescan a file that changed in place.
+    pub scanned: Map<str, i64>
+
+    pub selection: Selection
+    pub options: Options
+    pub thread: Option<Thread>
+    /// A new thread whose cards are still being uploaded.
+    pub incoming: Option<Thread>
+    pub rendering: bool
+    pub saving: bool
+
+    /// 0 fits the thread in the pane.
+    pub zoom: f64
+    pub pane: Pane
+    pub press: Option<Press>
+    pub drag: Option<Drag>
+    /// The settle timer is running: a selection change now drops the drag.
+    pub settling: bool
+
+    pub help: bool
+    pub inspecting: Option<str>
+    pub inspected: Option<Picture>
+    pub notice: str
+    pub notice_seq: u64
+
+    /// Jobs for the engine to hand to the workers.
+    pub outbox: Vec<Job>
+    /// Jobs handed out whose replies have not come back.
+    pub waiting: u64
+    /// Images for the engine to upload; `State.uploaded` files each texture.
+    pub uploads: Vec<Upload>
+    /// Textures nothing shows any more, for the engine to release.
+    pub trash: Vec<ui.ImageId>
+    /// Where the engine should scroll the preview.
+    pub scroll_to: Option<f64>
+}
+
+pub fn State.new(look: Look, faces: Faces, move words: Catalog, rtl: bool, mac: bool, folder: str) -> State {
+    State {
+        look,
+        faces,
+        words,
+        rtl,
+        mac,
+        folder: folder.clone(),
+        logo: .None,
+        glyphs: Map.new(),
+        shots: [],
+        lines: Map.new(),
+        thumbs: Map.new(),
+        scanned: Map.new(),
+        selection: Selection.new(),
+        options: Options { crop: true, merge: true },
+        thread: .None,
+        incoming: .None,
+        rendering: false,
+        saving: false,
+        zoom: 0.0,
+        pane: Pane { x: 0.0, y: 0.0, w: 0.0, h: 0.0, scroll: 0.0 },
+        press: .None,
+        drag: .None,
+        settling: false,
+        help: false,
+        inspecting: .None,
+        inspected: .None,
+        notice: "",
+        notice_seq: 0,
+        outbox: [],
+        waiting: 0,
+        uploads: [],
+        trash: [],
+        scroll_to: .None,
+    }
+}
+
+pub fn State.busy(s: State) -> bool {
+    s.rendering || s.saving
+}
+
+pub fn State.reordering(s: State) -> bool {
+    s.drag.is_some()
+}
+
+/// The board's colors: the thread's background once there is a thread.
+pub fn State.board(s: State) -> Board {
+    let background: Option<Rgb> = if s.thread is .Some(thread) { .Some(thread.background) } else { .None }
+    s.look.board(background)
+}
+
+/// The largest zoom that keeps the thread and its side controls inside a pane
+/// `pane_w` wide. The toolkit cannot scroll sideways, so the preview never
+/// grows wider than that.
+pub fn State.widest(s: State, pane_w: f64) -> f64 {
+    let card_w = if s.thread is .Some(thread) && !thread.rows.is_empty() { thread.rows[0].w.to_f64() } else { 0.0 }
+    std.f64.max(0.01, (pane_w - 180.0) / std.f64.max(1.0, card_w))
+}
+
+/// The preview layout for the thread on show in a pane of the given size;
+/// empty without a thread.
+pub fn State.preview_in(s: State, pane_w: f64, pane_h: f64) -> Preview {
+    let zoom = if s.zoom > 0.0 { std.f64.min(s.zoom, s.widest(pane_w)) } else { 0.0 }
+    if s.thread is .Some(thread) {
+        Preview.of(thread.rows, pane_w, pane_h, zoom)
+    } else {
+        Preview.of([], pane_w, pane_h, zoom)
+    }
+}
+
+/// The preview layout in the pane as the window last laid it out.
+pub fn State.preview(s: State) -> Preview {
+    s.preview_in(s.pane.w, s.pane.h)
+}
+
+/// The size an icon is drawn at, in points.
+pub fn Icon.points(icon: Icon) -> f64 {
+    match icon {
+        .Keyboard => 22.0,
+        .Undo | .Redo => 20.0,
+        .ArrowDownUp => 17.0,
+        .ArrowDown | .ArrowUp | .GripVertical => 16.0,
+        .Refresh => 15.0,
+        .Copy | .Download | .Minus | .Plus | .Scan => 18.0,
+    }
+}

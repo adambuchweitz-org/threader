@@ -1,0 +1,187 @@
+namespace threader
+
+priv fn rgb(value: str) -> Rgb {
+    Rgb.from_hex(value) ?? Rgb { r: 0, g: 0, b: 0 }
+}
+
+priv fn write_theme(directory: str, contents: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let theme_dir = std.path.join(directory, "theme")
+    std.sys.Fs.make_dir_all(theme_dir)?
+    std.sys.write_text(std.path.join(theme_dir, "colors.toml"), contents)?
+}
+
+test "theme falls back without a theme" {
+    provide { std.sys.MemFs } {
+        let theme = Theme.load("/missing")
+        assert !theme.available()
+        assert theme.accent() == rgb("#FFD60A")
+        assert theme.accent_foreground() == rgb("#000000")
+        assert !theme.light()
+    }
+}
+
+test "theme reads the palette" {
+    provide { std.sys.MemFs } {
+        write_theme("/", "mode = \"light\"\ntheme_type = \"dark\"\naccent = \"#112233\"\nbg = #fafafa # paper\nforeground = '#202020'\ncolor1 = \"#aa0000\"\n")?
+        let theme = Theme.load("/")
+        assert theme.available()
+        assert theme.accent() == rgb("#112233")
+        assert theme.accent_foreground() == rgb("#FFFFFF")
+        assert theme.background() == rgb("#fafafa")
+        assert theme.foreground() == rgb("#202020")
+        assert theme.color("red") == rgb("#aa0000")
+        assert theme.light()
+    }
+}
+
+test "theme line parser accepts quoted, bare and commented entries" {
+    assert parse_line("foreground = '#202020'").is_some()
+    assert parse_line("accent = \"#112233\" # trailing").is_some()
+    assert parse_line("bg = #fafafa # paper").is_some()
+    assert parse_line("  mode = light  ").is_some()
+    assert parse_line("theme_type='dark'").is_some()
+    assert parse_line("color1=#aBcDeF").is_some()
+    assert parse_line("accent = #112233#comment").is_some()
+}
+
+test "theme line parser rejects malformed entries" {
+    assert parse_line("Accent = \"#112233\"").is_none()
+    assert parse_line("accent = \"#112233'").is_none()
+    assert parse_line("accent = '#112233\"").is_none()
+    assert parse_line("accent = #12345").is_none()
+    assert parse_line("accent = #1122334").is_none()
+    assert parse_line("accent = \"#112233\" junk").is_none()
+    assert parse_line("accent = \" #112233\"").is_none()
+    assert parse_line("# comment only").is_none()
+    assert parse_line("= #112233").is_none()
+    assert parse_line("accent #112233").is_none()
+    assert parse_line("accent = lightx").is_none()
+}
+
+test "theme alias resolution prefers primary then Omarchy order" {
+    provide { std.sys.MemFs } {
+        write_theme("/a", "color0 = \"#101010\"\nfg = \"#e0e0e0\"\nred = \"#ff0000\"\ncolor1 = \"#010101\"\ncolor2 = \"#020202\"\ncolor3 = \"#030303\"\ncolor4 = \"#040404\"\npurple = \"#050505\"\ncolor6 = \"#060606\"\ncolor8 = \"#080808\"\ndark_foreground = \"#999999\"\nselection_background = \"#777777\"\n")?
+        let palette = read_palette("/a/theme/colors.toml")
+        assert palette.colors.lookup("background") == .Some(rgb("#101010"))
+        assert palette.colors.lookup("foreground") == .Some(rgb("#e0e0e0"))
+        assert palette.colors.lookup("red") == .Some(rgb("#ff0000"))
+        assert palette.colors.lookup("green") == .Some(rgb("#020202"))
+        assert palette.colors.lookup("yellow") == .Some(rgb("#030303"))
+        assert palette.colors.lookup("blue") == .Some(rgb("#040404"))
+        assert palette.colors.lookup("magenta") == .Some(rgb("#050505"))
+        assert palette.colors.lookup("cyan") == .Some(rgb("#060606"))
+        assert palette.colors.lookup("muted") == .Some(rgb("#080808"))
+        assert palette.colors.lookup("selection") == .Some(rgb("#777777"))
+        assert palette.colors.lookup("orange") == .Some(rgb("#030303"))
+        assert palette.colors.lookup("purple") == .Some(rgb("#050505"))
+    }
+}
+
+test "theme alias fallbacks use later names and background" {
+    provide { std.sys.MemFs } {
+        write_theme("/b", "background = \"#ffffff\"\ndark_foreground = \"#123456\"\n")?
+        let palette = read_palette("/b/theme/colors.toml")
+        assert palette.colors.lookup("muted") == .Some(rgb("#123456"))
+        assert palette.colors.lookup("selection") == .Some(rgb("#ffffff"))
+        assert palette.colors.lookup("orange") == .None
+    }
+}
+
+test "theme light comes from mode then theme_type" {
+    provide { std.sys.MemFs } {
+        write_theme("/m1", "mode = \"dark\"\ntheme_type = \"light\"\nbackground = \"#ffffff\"\n")?
+        assert !read_palette("/m1/theme/colors.toml").light
+        write_theme("/m2", "mode = \"light\"\ntheme_type = \"dark\"\nbackground = \"#000000\"\n")?
+        assert read_palette("/m2/theme/colors.toml").light
+        write_theme("/m3", "theme_type = \"light\"\nbackground = \"#000000\"\n")?
+        assert read_palette("/m3/theme/colors.toml").light
+        write_theme("/m4", "theme_type = \"dark\"\nbackground = \"#ffffff\"\n")?
+        assert !read_palette("/m4/theme/colors.toml").light
+    }
+}
+
+test "theme light.mode file wins over background" {
+    provide { std.sys.MemFs } {
+        write_theme("/l", "background = \"#000000\"\n")?
+        std.sys.write_text("/l/theme/light.mode", "")?
+        assert read_palette("/l/theme/colors.toml").light
+        write_theme("/l2", "mode = \"dark\"\nbackground = \"#ffffff\"\n")?
+        std.sys.write_text("/l2/theme/light.mode", "")?
+        assert !read_palette("/l2/theme/colors.toml").light
+    }
+}
+
+test "theme light falls back to a light background" {
+    provide { std.sys.MemFs } {
+        write_theme("/w", "background = \"#ffffff\"\n")?
+        assert read_palette("/w/theme/colors.toml").light
+        write_theme("/g", "background = \"#808080\"\n")?
+        assert read_palette("/g/theme/colors.toml").light
+        write_theme("/d", "background = \"#807f7f\"\n")?
+        assert !read_palette("/d/theme/colors.toml").light
+        write_theme("/k", "background = \"#000000\"\n")?
+        assert !read_palette("/k/theme/colors.toml").light
+    }
+}
+
+test "theme load clears light when the palette is empty" {
+    provide { std.sys.MemFs } {
+        write_theme("/e", "mode = \"light\"\n")?
+        let palette = read_palette("/e/theme/colors.toml")
+        assert palette.light
+        assert !Theme.load("/e").light()
+    }
+}
+
+test "theme colors fall back one key at a time" {
+    provide { std.sys.MemFs } {
+        write_theme("/c", "accent = \"#112233\"\nwarning = \"#445566\"\n")?
+        let theme = Theme.load("/c")
+        assert theme.color("accent") == rgb("#112233")
+        assert theme.color("red") == rgb("#f7768e")
+        assert theme.color("warning") == rgb("#445566")
+        assert theme.color("missing") == rgb("#e6e6e9")
+        assert theme.background() == rgb("#0e0e10")
+    }
+}
+
+test "theme equality detects a palette change" {
+    provide { std.sys.MemFs } {
+        write_theme("/q", "accent = \"#112233\"\n")?
+        let first = Theme.load("/q")
+        let second = Theme.load("/q")
+        assert first == second
+        write_theme("/q", "accent = \"#112234\"\n")?
+        assert first != Theme.load("/q")
+    }
+}
+
+test "accent foreground picks black or white by luminance" {
+    provide { std.sys.MemFs } {
+        write_theme("/dark", "accent = \"#000000\"\n")?
+        assert Theme.load("/dark").accent_foreground() == rgb("#FFFFFF")
+        write_theme("/light", "accent = \"#ffffff\"\n")?
+        assert Theme.load("/light").accent_foreground() == rgb("#000000")
+        write_theme("/hi", "accent = \"#777777\"\n")?
+        assert Theme.load("/hi").accent_foreground() == rgb("#000000")
+        write_theme("/lo", "accent = \"#757575\"\n")?
+        assert Theme.load("/lo").accent_foreground() == rgb("#FFFFFF")
+    }
+}
+
+test "default theme directory follows HOME" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("HOME", "/home/ada")
+        assert default_theme_directory() == "/home/ada/.local/state/omarchy/current"
+        std.sys.Env.Test.set("HOME", "/srv/host")
+        assert default_theme_directory() == "/srv/host/.local/state/omarchy/current"
+    }
+}
+
+test "a light.mode file beside a missing palette decides nothing" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/theme")?
+        std.sys.write_text("/theme/light.mode", "")?
+        assert !read_palette("/theme/colors.toml").light
+    }
+}

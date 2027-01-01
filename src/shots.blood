@@ -1,0 +1,254 @@
+namespace threader
+
+@derive(Eq)
+pub struct Shot {
+    pub path: str
+    pub modified_ms: i64
+    pub w: u32
+    pub h: u32
+}
+
+/// A file creation or encode failure when saving a rendered PNG.
+@derive(Copy, Eq)
+pub enum SaveError {
+    Encode
+    Io
+}
+
+/// The user's Pictures folder, following XDG user-dirs on Linux.
+pub fn pictures_folder() -> str needs { std.sys.Env, std.sys.Fs } {
+    let home = std.sys.Env.var("HOME") ?? ""
+    let user_dirs: Option<str> = if std.os.target() is .Linux {
+        let config_home = match std.sys.Env.var("XDG_CONFIG_HOME") {
+            .Some(value) if !value.is_empty() => value,
+            _ => std.path.join(home, ".config"),
+        }
+        read_user_dirs(std.path.join(config_home, "user-dirs.dirs"))
+    } else {
+        .None
+    }
+    pictures_for(std.os.target(), home, std.sys.Env.var("USERPROFILE") ?? "", user_dirs)
+}
+
+priv fn read_user_dirs(path: str) -> Option<str> needs { std.sys.Fs } {
+    try {
+        let text = std.sys.Fs.read_text(path)?
+        .Some(text)
+    } catch {
+        std.sys.IoError { .. } => .None
+        std.Malformed { .. } => .None
+    }
+}
+
+priv fn pictures_for(os: std.os.Os, home: str, user_profile: str, user_dirs: Option<str>) -> str {
+    match os {
+        .Linux => {
+            let folder = if user_dirs is .Some(text) {
+                parse_user_dirs_picture(text, home) ?? ""
+            } else {
+                ""
+            }
+            if folder.is_empty() { std.path.join(home, "Pictures") } else { folder }
+        }
+        .MacOs => std.path.join(home, "Pictures"),
+        .Windows => {
+            let base = if user_profile.is_empty() { home } else { user_profile }
+            windows_child(base, "Pictures")
+        }
+        .Wasm => ""
+    }
+}
+
+priv fn windows_child(base: str, child: str) -> str {
+    if base.is_empty() { return child.clone() }
+    if base.ends_with("\\") || base.ends_with("/") { "${base}${child}" } else { "${base}\\${child}" }
+}
+
+priv fn parse_user_dirs_picture(text: str, home: str) -> Option<str> {
+    for line in text.lines() {
+        let trimmed = line.trim()
+        if trimmed.is_empty() || trimmed.starts_with("#") { continue }
+        let eq = trimmed.find("=") catch { std.NotFound { .. } => continue }
+        if trimmed[0..eq] != "XDG_PICTURES_DIR" { continue }
+        let raw = trimmed[eq + 1..trimmed.len()].trim()
+        let value = unquote(raw)
+        let expanded = if value.starts_with("$$HOME/") {
+            "${home}${value[5..value.len()]}"
+        } else if value == "$$HOME" {
+            home.clone()
+        } else {
+            value
+        }
+        if !expanded.is_empty() && expanded.starts_with("/") {
+            return .Some(expanded)
+        }
+    }
+    .None
+}
+
+priv fn unquote(raw: str) -> str {
+    if raw.len() >= 2 {
+        let first = raw.byte(0)
+        let last = raw.byte(raw.len() - 1)
+        if (first == '"' || first == '\'') && first == last {
+            return raw[1..raw.len() - 1].clone()
+        }
+    }
+    raw.clone()
+}
+
+/// The folder new screenshots land in, optionally overridden by THREADER_SCREENSHOTS.
+pub fn screenshot_folder() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    match std.sys.Env.var("THREADER_SCREENSHOTS") {
+        .Some(path) if !path.is_empty() => return path.replace("\\", "/"),
+        _ => {}
+    }
+    match std.os.target() {
+        .Linux => std.path.join(pictures_folder(), "Screenshots"),
+        .Windows => "${pictures_folder()}/Screenshots",
+        .MacOs => mac_screenshot_folder(std.sys.Env.var("HOME") ?? ""),
+        .Wasm => "",
+    }
+}
+
+priv fn mac_screenshot_folder(home: str) -> str needs { std.sys.Process } {
+    let cmd = std.sys.command("defaults")
+    std.sys.arg(mut cmd, "read")
+    std.sys.arg(mut cmd, "com.apple.screencapture")
+    std.sys.arg(mut cmd, "location")
+    let output = std.sys.Process.run_status(cmd) catch {
+        std.sys.IoError { .. } => return std.path.join(home, "Desktop")
+    }
+    match output.status {
+        .Code { code } => if code == 0 {
+            mac_location(output.stdout, home)
+        } else {
+            std.path.join(home, "Desktop")
+        },
+        _ => std.path.join(home, "Desktop"),
+    }
+}
+
+priv fn mac_location(raw: str, home: str) -> str {
+    let trimmed = raw.trim()
+    let expanded = if trimmed.starts_with("~/") {
+        "${home}${trimmed[1..trimmed.len()]}"
+    } else {
+        trimmed.clone()
+    }
+    if expanded.starts_with("/") && expanded.len() > 0 {
+        expanded
+    } else {
+        std.path.join(home, "Desktop")
+    }
+}
+
+/// The ten newest readable screenshot files in `folder`, newest first.
+pub fn recent_shots(folder: str) -> Vec<Shot> needs { std.sys.Fs } {
+    let entries = std.sys.Fs.list(folder) catch { std.sys.IoError { .. } => return [] }
+    let candidates: Vec<(str, i64)> = []
+    for entry in entries {
+        if entry.kind is .File && is_shot_name(entry.name) {
+            let path = std.path.join(folder, entry.name)
+            let stat = std.sys.Fs.stat(path) catch { std.sys.IoError { .. } => continue }
+            candidates.push((path, timestamp_ms(stat.modified)))
+        }
+    }
+    candidates.sort_by { a, b =>
+        match b.1.cmp(a.1) {
+            .Equal => a.0.cmp(b.0),
+            ordering => ordering,
+        }
+    }
+    let shots: Vec<Shot> = []
+    for candidate in move candidates {
+        if shots.len() == 10 { break }
+        let (path, modified_ms) = candidate
+        let .Some((w, h)) = image_size(path) else { continue }
+        shots.push(Shot { path, modified_ms, w, h })
+    }
+    shots
+}
+
+/// Changes whenever the folder's names, sizes or modification times change.
+pub fn folder_stamp(folder: str) -> u64 needs { std.sys.Fs } {
+    let entries = std.sys.Fs.list(folder) catch { std.sys.IoError { .. } => return 0 }
+    entries.sort_by { a, b => a.name.cmp(b.name) }
+    let data = std.bytes.Bytes.new()
+    for entry in entries {
+        data.push_str(entry.name)
+        data.push_byte(0)
+        let stat = std.sys.Fs.stat(std.path.join(folder, entry.name)) catch {
+            std.sys.IoError { .. } => continue
+        }
+        data.push_u64(stat.len)
+        data.push_byte(0)
+        data.push_i64(stat.modified.ns)
+        data.push_byte(0)
+    }
+    std.hash.fnv1a(data.view_of())
+}
+
+/// Short local time label such as "3:07 PM".
+pub fn clock_label(modified_ms: i64) -> str needs { std.sys.Clock } {
+    let timestamp = std.time.Timestamp { ns: modified_ms * 1_000_000 }
+    let dt = std.time.local(timestamp) catch { std.sys.IoError { .. } => std.time.utc(timestamp) }
+    clock_label_at(dt)
+}
+
+priv fn clock_label_at(dt: std.time.DateTime) -> str {
+    let hour24 = dt.time.hour.to_u64()
+    let hour12 = if hour24 % 12 == 0 { 12 } else { hour24 % 12 }
+    let minute = dt.time.minute.to_u64()
+    let minute_text = if minute < 10 { "0${minute}" } else { "${minute}" }
+    let ampm = if hour24 < 12 { "AM" } else { "PM" }
+    "${hour12}:${minute_text} ${ampm}"
+}
+
+/// Thread render filename in local time, e.g. Thread-20250102-030405-678.png.
+pub fn thread_file_name(now_ms: i64) -> str needs { std.sys.Clock } {
+    let timestamp = std.time.Timestamp { ns: now_ms * 1_000_000 }
+    let dt = std.time.local(timestamp) catch { std.sys.IoError { .. } => std.time.utc(timestamp) }
+    thread_file_name_at(dt, now_ms)
+}
+
+priv fn thread_file_name_at(dt: std.time.DateTime, now_ms: i64) -> str {
+    let stamp = std.time.format_civil(dt, "%Y%m%d-%H%M%S")
+    let millis_i = now_ms % 1000
+    let millis = if millis_i < 0 { (millis_i + 1000).to_u64() } else { millis_i.to_u64() }
+    let millis_text = if millis < 10 {
+        "00${millis}"
+    } else if millis < 100 {
+        "0${millis}"
+    } else {
+        "${millis}"
+    }
+    "Thread-${stamp}-${millis_text}.png"
+}
+
+/// Encodes a PNG and atomically replaces `<folder>/<name>`, creating the folder.
+pub fn save_png(source: image.Image, folder: str, name: str) -> str needs { std.sys.Fs } fails { SaveError } {
+    let bytes = image.png_encode(source) catch { _ => fail SaveError.Encode }
+    std.sys.Fs.make_dir_all(folder) catch { _ => fail SaveError.Io }
+    let path = std.path.join(folder, name)
+    std.sys.Fs.write_atomic(path, bytes) catch { _ => fail SaveError.Io }
+    path
+}
+
+priv fn is_shot_name(name: str) -> bool {
+    let ext = std.path.extension(name) catch { std.NotFound {} => return false }
+    match std.text.lower(ext) {
+        "png" | "jpg" | "jpeg" | "webp" => true,
+        _ => false,
+    }
+}
+
+priv fn timestamp_ms(t: std.time.Timestamp) -> i64 {
+    if t.ns >= 0 { t.ns / 1_000_000 } else { -((-t.ns + 999_999) / 1_000_000) }
+}
+
+priv fn image_size(path: str) -> Option<(u32, u32)> needs { std.sys.Fs } {
+    let bytes = std.sys.Fs.read(path) catch { std.sys.IoError { .. } => return .None }
+    let header = image.probe(bytes, image.Caps { max_pixels: std.u64.MAX, max_chunks: std.u64.MAX })?
+    .Some((header.w, header.h))
+}

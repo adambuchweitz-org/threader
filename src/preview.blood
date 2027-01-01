@@ -1,0 +1,185 @@
+namespace threader
+
+/// Where one card sits in the column, measured from the top of the column.
+@derive(Copy, Eq)
+pub struct Slot {
+    pub y: f64
+    pub h: f64
+    pub card_h: f64
+    pub inset: f64
+}
+
+/// The preview pane's layout for one frame.
+pub struct Preview {
+    pub ratio: f64
+    pub gap: f64
+    pub paper_w: f64
+    pub content_w: f64
+    pub content_h: f64
+    pub stack_x: f64
+    pub stack_y: f64
+    pub stack_h: f64
+    pub slots: Vec<Slot>
+}
+
+/// An in-progress drag of one card. All points are in the pane's viewport coordinates.
+@derive(Copy, Eq)
+pub struct Drag {
+    pub grabbed: u64
+    pub destination: u64
+    pub origin_x: f64
+    pub origin_y: f64
+    pub pointer_x: f64
+    pub pointer_y: f64
+    pub scroll_start: f64
+    pub settling: bool
+}
+
+priv fn preview_gap(count: u64, view_h: f64) -> f64 {
+    let n = count.to_f64()
+    let spread = (view_h - 24.0 - 18.0 * n) / std.f64.max(1.0, n - 1.0)
+    std.f64.max(10.0, std.f64.min(20.0, spread))
+}
+
+priv fn preview_card_width(rows: [Rect]) -> f64 {
+    if rows.is_empty() { 0.0 } else { rows[0].w.to_f64() }
+}
+
+priv fn preview_tallest(rows: [Rect]) -> f64 {
+    let tallest = 0.0
+    for row in rows {
+        let h = row.h.to_f64()
+        if h > tallest { tallest = h }
+    }
+    tallest
+}
+
+pub fn fit_ratio(rows: [Rect], view_w: f64, view_h: f64) -> f64 {
+    let count = rows.len().to_f64()
+    let gap = preview_gap(rows.len(), view_h)
+    let available = view_h - 24.0 - gap * std.f64.max(0.0, count - 1.0)
+    let high_start = std.f64.min(1.0, (view_w - 180.0) / std.f64.max(1.0, preview_card_width(rows)))
+    if count * 18.0 > available {
+        return std.f64.min(high_start, 18.0 / std.f64.max(1.0, preview_tallest(rows)))
+    }
+    let low = 0.0
+    let high = high_start
+    let step = 0u64
+    while step < 18 {
+        let mid = (high + low) / 2.0
+        let needed = 0.0
+        for row in rows {
+            needed += std.f64.max(18.0, row.h.to_f64() * mid)
+        }
+        if needed > available { high = mid } else { low = mid }
+        step += 1
+    }
+    if low > 0.99999 { 1.0 } else { low }
+}
+
+pub fn Preview.of(rows: [Rect], view_w: f64, view_h: f64, zoom: f64) -> Preview {
+    let ratio = if zoom > 0.0 { zoom } else { fit_ratio(rows, view_w, view_h) }
+    let gap = preview_gap(rows.len(), view_h)
+    let paper_w = std.f64.max(1.0, preview_card_width(rows) * ratio)
+    let slots: Vec<Slot> = []
+    let y = 0.0
+    for row in rows {
+        let card_h = row.h.to_f64() * ratio
+        let h = std.f64.max(18.0, card_h)
+        let inset = (h - card_h) / 2.0
+        slots.push(Slot { y, h, card_h, inset })
+        y += h + gap
+    }
+    let stack_h = if slots.is_empty() { 0.0 } else {
+        let last = slots[slots.len() - 1]
+        last.y + last.h
+    }
+    let content_w = std.f64.max(view_w, paper_w + 180.0)
+    let content_h = std.f64.max(view_h, stack_h + 24.0)
+    let stack_x = (content_w - paper_w) / 2.0
+    let stack_y = std.f64.max(12.0, (view_h - stack_h) / 2.0)
+    Preview {
+        ratio,
+        gap,
+        paper_w,
+        content_w,
+        content_h,
+        stack_x,
+        stack_y,
+        stack_h,
+        slots,
+    }
+}
+
+pub fn zoomed(ratio: f64, factor: f64) -> f64 {
+    std.f64.clamp(ratio * factor, 0.01, 3.0)
+}
+
+pub fn Drag.dx(d: Drag) -> f64 {
+    d.pointer_x - d.origin_x
+}
+
+pub fn Drag.dy(d: Drag, scroll_y: f64) -> f64 {
+    d.pointer_y - d.origin_y + scroll_y - d.scroll_start
+}
+
+pub fn Preview.track(p: Preview, drag: Drag, scroll_y: f64) -> u64 {
+    if drag.settling || drag.grabbed >= p.slots.len() { return drag.destination }
+    let source = p.slots[drag.grabbed]
+    let dy = drag.dy(scroll_y)
+    let target = drag.grabbed
+    let i = 0u64
+    while i < p.slots.len() {
+        let other = p.slots[i]
+        let middle = other.y + other.h / 2.0
+        if i < drag.grabbed && source.y + dy < middle {
+            target = i
+            break
+        }
+        if i > drag.grabbed && source.y + source.h + dy > middle {
+            target = i
+        }
+        i += 1
+    }
+    target
+}
+
+pub fn Drag.shift(d: Drag, index: u64) -> i64 {
+    if index == d.grabbed { return d.destination.to_i64() - d.grabbed.to_i64() }
+    if index > d.grabbed && index <= d.destination { return -1 }
+    if index < d.grabbed && index >= d.destination { return 1 }
+    0
+}
+
+pub fn Preview.offset(p: Preview, drag: Drag, index: u64) -> f64 {
+    if drag.grabbed >= p.slots.len() || drag.destination >= p.slots.len() { return 0.0 }
+    let shift = drag.shift(index)
+    if shift == 0 { return 0.0 }
+    let source = p.slots[drag.grabbed]
+    if index != drag.grabbed { return shift.to_f64() * (source.h + p.gap) }
+    let own = p.slots[index]
+    let target = p.slots[drag.destination]
+    let extra = if shift > 0 { target.h - own.h } else { 0.0 }
+    target.y - own.y + extra
+}
+
+pub fn autoscroll(pointer_y: f64, view_h: f64) -> f64 {
+    let speed = std.f64.min(0.0, pointer_y - 32.0) + std.f64.max(0.0, pointer_y - view_h + 32.0)
+    std.f64.clamp(speed / 3.0, -16.0, 16.0)
+}
+
+pub fn card_corner(w: f64, h: f64, ratio: f64) -> f64 {
+    std.f64.max(std.f64.min(12.0, std.f64.min(w / 4.0, h / 4.0)), 18.0 * ratio)
+}
+
+pub fn connector_width(paper_w: f64) -> f64 {
+    std.f64.clamp(paper_w / 112.0, 2.0, 5.0)
+}
+
+pub fn outline_thickness(card_w: f64) -> f64 {
+    std.f64.clamp(card_w / 80.0, 2.0, 6.0)
+}
+
+pub fn far_enough(from_x: f64, from_y: f64, to_x: f64, to_y: f64) -> bool {
+    std.f64.hypot(to_x - from_x, to_y - from_y) >= 5.0
+}

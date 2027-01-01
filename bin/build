@@ -1,6 +1,8 @@
 #!/bin/bash
 set -euo pipefail
 
+# Arguments go to `blood build`. On Linux, point BLOOD_CC at a Clang that can see
+# wgpu-native first (see "Build from source" in the README).
 root="$(cd "$(dirname "$0")/.." && pwd)"
-cmake -S "$root" -B "$root/build" -DCMAKE_BUILD_TYPE=Release >/dev/null
-cmake --build "$root/build" -j2
+cd "$root"
+blood build -o "$root/threader" "$@"

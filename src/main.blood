@@ -1,0 +1,412 @@
+namespace threader
+
+/// What the engine remembers about the world outside the window, to notice changes.
+struct MainWatch {
+    stamp: u64
+    theme: str
+    language: str
+    linux: bool
+}
+
+/// The engine's own bookkeeping between frames.
+struct MainDesk {
+    /// Where the fonts and the logo are installed.
+    share: str
+    logo_tried: bool
+    /// Textures the last frame stopped showing, released once a newer frame is up.
+    doomed: Vec<ui.ImageId>
+}
+
+/// `omarchy agent look app` runs the app without a display: size the window,
+/// press some keys, save a picture of it once it has settled, and quit.
+struct MainStage {
+    shot: str
+    w: f32
+    h: f32
+    keys: Vec<str>
+    delay_ms: u64
+}
+
+pub fn main() -> u8 {
+    provide { ui.WindowHost, std.sys.Host, std.tasks.PoolTasks } {
+        main_run()
+    }
+}
+
+/// A worker: does each job as it comes, until the jobs are closed.
+priv fn main_work(jobs: std.sync.Channel<Job>, replies: std.sync.Channel<Reply>, folder: str) -> u64 needs { std.sys.Fs, std.sys.Clock } {
+    let bench = Bench.new(folder)
+    let done: u64 = 0
+    let working = true
+    while working {
+        let job = try { jobs.recv()? } catch {
+            std.sync.ChannelClosed {} => {
+                working = false
+                continue
+            }
+        }
+        let _ = replies.try_send(bench.run(move job))
+        done += 1
+    }
+    done
+}
+
+priv fn main_run() -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
+    let quick = std.sync.Channel<Job>.unbounded()
+    let slow = std.sync.Channel<Job>.unbounded()
+    let replies = std.sync.Channel<Reply>.unbounded()
+    let folder = std.path.join(pictures_folder(), "Threads")
+    // Scans and inspections on one worker, the thread itself on another, so a
+    // long stitch never holds up the gallery.
+    let status = scope {
+        let scanner = fork { main_work(quick, replies, folder) }
+        let stitcher = fork { main_work(slow, replies, folder) }
+        let status = main_window(quick, slow, replies)
+        std.sync.Channel.close(quick)
+        std.sync.Channel.close(slow)
+        let _ = std.tasks.Task.join(move scanner)
+        let _ = std.tasks.Task.join(move stitcher)
+        status
+    }
+    std.sync.Channel.release(move quick)
+    std.sync.Channel.release(move slow)
+    std.sync.Channel.release(move replies)
+    status
+}
+
+priv fn main_window(quick: std.sync.Channel<Job>, slow: std.sync.Channel<Job>, replies: std.sync.Channel<Reply>) -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let linux = std.os.target() is .Linux
+    let watch = MainWatch {
+        stamp: 0,
+        theme: default_theme_directory(),
+        language: default_language_file(),
+        linux,
+    }
+    let desk = MainDesk { share: main_share(), logo_tried: false, doomed: [] }
+    let stage = main_stage()
+    let r = if stage.is_some() {
+        ui.app.Runner.open_headless<ui.app.Main, Msg>(.Scale1x)
+    } else {
+        ui.app.Runner.open<ui.app.Main, Msg>()
+    }
+    defer r.close()
+    let language = read_language(watch.language)
+    let s = State.new(
+        Look.of(Theme.load(watch.theme), linux),
+        main_fonts(mut r, desk.share),
+        Catalog.load(language),
+        is_right_to_left(language),
+        std.os.target() is .MacOs,
+        screenshot_folder(),
+    )
+    let size = if stage is .Some(staged) { ui.Size { w: staged.w, h: staged.h } } else { ui.Size { w: 1080.0, h: 760.0 } }
+    let first = ui.Cmds.new<Msg>()
+    main_on(mut s, .Refresh, mut first, mut watch, quick, slow, replies)
+    if move stage is .Some(staged) {
+        return main_staged(mut r, mut s, mut watch, mut desk, move staged, size, quick, slow, replies)
+    }
+    let opened = false
+    let running = true
+    while running {
+        running = r.next(
+            mut s,
+            { s, mut sh => main_shell(s, mut sh, size) },
+            { _window, s, mut v => draw(s, mut v) },
+            { mut s, move msg, mut cmds => main_on(mut s, move msg, mut cmds, mut watch, quick, slow, replies) },
+        )
+        if r.is_open(ui.app.MAIN) {
+            opened = true
+        } else if !opened {
+            return 2
+        }
+        main_sync(mut r, mut s, mut desk)
+    }
+    0
+}
+
+/// The window and the timers it needs right now. A timer that is not declared stops.
+priv fn main_shell(s: State, mut sh: ui.app.Shell<ui.app.Main, Msg>, size: ui.Size) {
+    sh.window_with(ui.app.MAIN, "Threader", ui.app.WindowSpec {
+        kind: .Standard { initial_size: size, min: .Some(ui.Size { w: 700.0, h: 460.0 }) },
+        theme: if s.look.dark { .Dark } else { .Light },
+        capacity: 4096,
+    })
+    sh.every("watch", std.time.seconds(1), .Watch)
+    if s.waiting > 0 { sh.every("poll", std.time.millis(12), .Poll) }
+    if s.drag is .Some(drag) && !drag.settling { sh.every("drag", std.time.millis(16), .DragTick) }
+}
+
+/// The edge of the app: messages that touch threads, files or the clipboard
+/// are handled here, and everything else is `update`'s.
+priv fn main_on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>, mut watch: MainWatch, quick: std.sync.Channel<Job>, slow: std.sync.Channel<Job>, replies: std.sync.Channel<Reply>) needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    match msg {
+        .Poll => {
+            let waiting = true
+            while waiting {
+                match replies.try_recv() {
+                    .Ok(reply) => {
+                        if s.waiting > 0 { s.waiting -= 1 }
+                        main_reply(mut s, move reply, mut cmds)
+                    }
+                    .Err(_) => waiting = false,
+                }
+            }
+        }
+        .Watch => main_look_around(mut s, mut cmds, mut watch, false),
+        .Refresh => main_look_around(mut s, mut cmds, mut watch, true),
+        other => update(mut s, move other, mut cmds),
+    }
+    for job in move std.mem.take(mut s.outbox) {
+        s.waiting += 1
+        let sent = match job {
+            .Scan { .. } | .Inspect { .. } => quick.try_send(move job),
+            .Compose { .. } | .Copy { .. } | .Save { .. } => slow.try_send(move job),
+        }
+        if sent.is_err() { s.waiting -= 1 }
+    }
+}
+
+priv fn main_reply(mut s: State, move reply: Reply, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    match reply {
+        .Encoded { png } => {
+            let ok = if png is .Some(bytes) { copy_png(bytes) } else { false }
+            update(mut s, .Copied { ok }, mut cmds)
+        }
+        other => update(mut s, .Reply { reply: other }, mut cmds),
+    }
+}
+
+/// Catches up with the screenshot folder, the theme and the language.
+priv fn main_look_around(mut s: State, mut cmds: ui.Cmds<Msg>, mut watch: MainWatch, forced: bool) needs { std.sys.Fs } {
+    let stamp = folder_stamp(s.folder)
+    if forced || stamp != watch.stamp {
+        watch.stamp = stamp
+        update(mut s, .Shots { shots: recent_shots(s.folder) }, mut cmds)
+    }
+    if watch.linux {
+        let look = Look.of(Theme.load(watch.theme), true)
+        if look != s.look { update(mut s, .Looked { look }, mut cmds) }
+    }
+    let language = read_language(watch.language)
+    if language != s.words.language() {
+        update(mut s, .Spoke { words: Catalog.load(language), rtl: is_right_to_left(language) }, mut cmds)
+    }
+}
+
+/// After every turn: textures in and out, the preview's place and scroll read
+/// back, and a redraw asked for when any of it changed what is on show.
+priv fn main_sync(mut r: ui.app.Runner<ui.app.Main, Msg>, mut s: State, mut desk: MainDesk) needs { ui.WindowHost, std.sys.Fs } {
+    let .Some(slot) = r.find_slot(ui.app.MAIN) else { return }
+    let leased = r.take_slot(slot)
+    if move leased is .Some(window) {
+        defer r.restore_slot(slot, move window)
+        let changed = false
+        for id in move std.mem.take(mut desk.doomed) { window.sh.release_image(id) }
+        if !desk.logo_tried {
+            desk.logo_tried = true
+            s.logo = main_logo(mut window.sh, desk.share)
+            changed = true
+        }
+        for upload in move std.mem.take(mut s.uploads) {
+            let picture = main_upload(mut window.sh, upload.image)
+            s.uploaded(move upload.target, picture)
+            changed = true
+        }
+        if main_glyphs(mut window.sh, mut s) { changed = true }
+        for id in move std.mem.take(mut s.trash) {
+            if !id.is_none() { desk.doomed.push(id) }
+            changed = true
+        }
+        let key = preview_key()
+        if std.mem.take(mut s.scroll_to) is .Some(wanted) {
+            let now = window.session.scene.scroll_of(key).to_f64()
+            let most = std.f64.max(0.0, s.preview().content_h - s.pane.h)
+            let _ = window.session.scene.eph.scroll_by(key, (wanted - now).to_f32(), most.to_f32(), window.session.now_ns())
+            changed = true
+        }
+        if window.session.scene.rect_of(key) is .Some(rect) {
+            let pane = Pane {
+                x: rect.x.to_f64(),
+                y: rect.y.to_f64(),
+                w: rect.w.to_f64(),
+                h: rect.h.to_f64(),
+                scroll: window.session.scene.scroll_of(key).to_f64(),
+            }
+            // Only a held card is drawn from the scroll offset.
+            let moved = pane.x != s.pane.x || pane.y != s.pane.y || pane.w != s.pane.w || pane.h != s.pane.h
+            if moved || (pane.scroll != s.pane.scroll && s.drag.is_some()) { changed = true }
+            s.pane = pane
+        }
+        if changed { window.session.invalidate() }
+    }
+}
+
+priv fn main_upload(mut sh: ui.Window, source: image.Image) -> Picture needs { ui.WindowHost } {
+    let id = sh.upload_image(source.pixels.view_of(), source.w.to_u64(), source.h.to_u64())
+    Picture { id, w: source.w, h: source.h }
+}
+
+priv fn main_logo(mut sh: ui.Window, share: str) -> Option<Picture> needs { ui.WindowHost, std.sys.Fs } {
+    let source = std.sys.Fs.read(std.path.join(share, "threader.svg")) catch { std.sys.IoError { .. } => return .None }
+    let pixels = logo_pixels(source, 64)?
+    .Some(main_upload(mut sh, pixels))
+}
+
+/// Keeps one texture per icon in every color the window draws icons in.
+priv fn main_glyphs(mut sh: ui.Window, mut s: State) -> bool needs { ui.WindowHost } {
+    let board = s.board()
+    let tints: Vec<Rgb> = [s.look.ink, s.look.disabled_ink, s.look.muted, s.look.accent_text, board.secondary, board.foreground]
+    let changed = false
+    let stale: Vec<Glyph> = []
+    for glyph in s.glyphs.keys_view() {
+        if !tints.contains(glyph.tint) { stale.push(glyph) }
+    }
+    for glyph in stale {
+        if s.glyphs.remove(glyph) is .Some(old) { s.trash.push(old.id) }
+        changed = true
+    }
+    for tint in tints {
+        for icon in Icon.all() {
+            let glyph = Glyph { icon, tint }
+            if s.glyphs.contains(glyph) { continue }
+            // Twice the point size, so the icon stays sharp on a dense screen.
+            let size = std.f64.round(icon.points() * 2.0).to_u32()
+            let picture = match icon.pixels(tint, size) {
+                .Some(pixels) => main_upload(mut sh, pixels),
+                .None => Picture { id: ui.ImageId.none(), w: 0, h: 0 },
+            }
+            s.glyphs.insert(glyph, picture)
+            changed = true
+        }
+    }
+    changed
+}
+
+/// The folder the fonts and the logo were installed to, found from where the
+/// program itself is: beside it (a build tree or a Windows folder), under
+/// `share/threader` (Linux packages), or in a macOS bundle's `Resources`.
+priv fn main_share() -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    if std.sys.Env.var("THREADER_SHARE") is .Some(chosen) && !chosen.is_empty() { return chosen }
+    let program = std.sys.Process.self_path() catch { std.sys.IoError { .. } => return "share" }
+    // The program's path uses the host's separators, which on Windows the
+    // plain path helpers do not split on.
+    let host = std.path.host_flavor()
+    let beside = std.path.parent_in(host, program) ?? "."
+    let above = std.path.parent_in(host, beside) ?? "."
+    let places: Vec<str> = [
+        std.path.join(beside, "share"),
+        std.path.join(std.path.join(above, "share"), "threader"),
+        std.path.join(above, "Resources"),
+    ]
+    for place in places {
+        let found = std.sys.Fs.exists(std.path.join(place, "threader.svg")) catch { std.sys.IoError { .. } => false }
+        if found { return place.clone() }
+    }
+    places[0].clone()
+}
+
+priv fn main_font(mut r: ui.app.Runner<ui.app.Main, Msg>, share: str, file: str, slot: u8, fallback: u8) -> u8 needs { ui.WindowHost, std.sys.Fs } {
+    let path = std.path.join(std.path.join(share, "fonts"), file)
+    let found = std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false }
+    if !found { return fallback }
+    r.font(slot, path, 0)
+    slot
+}
+
+/// Geist when its files are installed, else the system's faces.
+priv fn main_fonts(mut r: ui.app.Runner<ui.app.Main, Msg>, share: str) -> Faces needs { ui.WindowHost, std.sys.Fs } {
+    Faces {
+        regular: main_font(mut r, share, "Geist-Regular.ttf", ui.FACE_USER, ui.FACE_REGULAR),
+        medium: main_font(mut r, share, "Geist-Medium.ttf", ui.FACE_USER + 1, ui.FACE_MEDIUM),
+        semibold: main_font(mut r, share, "Geist-SemiBold.ttf", ui.FACE_USER + 2, ui.FACE_SEMIBOLD),
+        bold: main_font(mut r, share, "Geist-Bold.ttf", ui.FACE_USER + 3, ui.FACE_BOLD),
+        mono: main_font(mut r, share, "GeistMono-Regular.ttf", ui.FACE_USER + 4, ui.FACE_MONO),
+        mono_medium: main_font(mut r, share, "GeistMono-Medium.ttf", ui.FACE_USER + 5, ui.FACE_MONO),
+    }
+}
+
+priv fn main_stage() -> Option<MainStage> needs { std.sys.Env } {
+    let shot = std.sys.Env.var("OMARCHY_LOOK_SCREENSHOT")?
+    if shot.is_empty() { return .None }
+    let w: f32 = 1080.0
+    let h: f32 = 760.0
+    let size = (std.sys.Env.var("OMARCHY_LOOK_SIZE") ?? "").split("x")
+    if size.len() == 2 {
+        w = (std.num.parse_u64(size[0]) ?? 1080).to_f32()
+        h = (std.num.parse_u64(size[1]) ?? 760).to_f32()
+    }
+    let keys: Vec<str> = []
+    for key in (std.sys.Env.var("OMARCHY_LOOK_KEYS") ?? "").split(" ") {
+        if !key.is_empty() { keys.push(key.clone()) }
+    }
+    let delay_ms = std.num.parse_u64(std.sys.Env.var("OMARCHY_LOOK_DELAY_MS") ?? "") ?? 1500
+    .Some(MainStage { shot, w, h, keys, delay_ms })
+}
+
+/// The message a shortcut sends, by its name as Qt wrote key sequences
+/// ("Ctrl+Shift+Z"), or none when that shortcut is off right now.
+priv fn main_key(s: State, key: str) -> Option<Msg> {
+    let digits = "1234567890"
+    if key.len() == 1 && digits.contains(key) {
+        let index = digits.find(key) ?? 0
+        return if index < s.shots.len() { .Some(.Toggle { index }) } else { .None }
+    }
+    match key {
+        "Space" | "Ctrl+C" => .Some(.Copy),
+        "Ctrl+S" => .Some(.Save),
+        "Ctrl+Z" => if s.selection.can_undo() { .Some(.Undo) } else { .None },
+        "Ctrl+Shift+Z" => if s.selection.can_redo() { .Some(.Redo) } else { .None },
+        "Ctrl++" => .Some(.Zoom { factor: 1.25 }),
+        "Ctrl+-" => .Some(.Zoom { factor: 0.8 }),
+        "Ctrl+0" => .Some(.Zoom { factor: 0.0 }),
+        "F5" => .Some(.Refresh),
+        "?" => .Some(.Help),
+        "Q" => .Some(.Quit),
+        "Escape" => .Some(.Escape),
+        _ => .None,
+    }
+}
+
+priv fn main_staged(mut r: ui.app.Runner<ui.app.Main, Msg>, mut s: State, mut watch: MainWatch, mut desk: MainDesk, move stage: MainStage, size: ui.Size, quick: std.sync.Channel<Job>, slow: std.sync.Channel<Job>, replies: std.sync.Channel<Reply>) -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    r.set_quit_policy(.Explicit)
+    r.set_idle_wait_ms(0)
+    let began = std.sys.Clock.now()
+    let pressed: u64 = 0
+    let finish_ms = 800 + stage.keys.len() * 300 + stage.delay_ms
+    let status: u8 = 0
+    let running = true
+    while running {
+        r.wake_now()
+        running = r.next(
+            mut s,
+            { s, mut sh => main_shell(s, mut sh, size) },
+            { _window, s, mut v => draw(s, mut v) },
+            { mut s, move msg, mut cmds => main_on(mut s, move msg, mut cmds, mut watch, quick, slow, replies) },
+        )
+        if !r.is_open(ui.app.MAIN) { return 2 }
+        let elapsed_ms = (std.sys.Clock.now() - began) / 1_000_000
+        let _ = r.send(mut s, ui.app.MAIN, .Poll, { mut s, move msg, mut cmds =>
+            main_on(mut s, move msg, mut cmds, mut watch, quick, slow, replies)
+        })
+        if pressed < stage.keys.len() && elapsed_ms >= 800 + pressed * 300 {
+            if main_key(s, stage.keys[pressed]) is .Some(msg) {
+                let _ = r.send(mut s, ui.app.MAIN, move msg, { mut s, move msg, mut cmds =>
+                    main_on(mut s, move msg, mut cmds, mut watch, quick, slow, replies)
+                })
+            }
+            pressed += 1
+        }
+        main_sync(mut r, mut s, mut desk)
+        if elapsed_ms >= finish_ms {
+            let saved = false
+            let _ = r.with_window(ui.app.MAIN, { mut window => saved = window.screenshot(stage.shot) })
+            // A missing logo means the app did not find its share folder, which a
+            // package check needs to hear about.
+            status = if !saved { 3 } else if s.logo.is_none() { 4 } else { 0 }
+            r.request_quit()
+            running = false
+        }
+        std.time.sleep(std.time.millis(5))
+    }
+    status
+}

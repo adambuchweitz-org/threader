@@ -1,0 +1,271 @@
+namespace threader
+
+priv struct ViewTestApp {
+    state: State
+    last: str
+    count: u64
+}
+
+priv fn view_test_faces() -> Faces {
+    Faces {
+        regular: ui.FACE_REGULAR
+        medium: ui.FACE_MEDIUM
+        semibold: ui.FACE_SEMIBOLD
+        bold: ui.FACE_BOLD
+        mono: ui.FACE_MONO
+        mono_medium: ui.FACE_MONO
+    }
+}
+
+priv fn view_test_look() -> Look needs { std.sys.Fs } {
+    Look.of(Theme.load("/missing"), true)
+}
+
+priv fn view_test_app(look: Look, rtl: bool) -> ViewTestApp {
+    ViewTestApp {
+        state: State.new(look, view_test_faces(), Catalog.load("en"), rtl, false, "/shots")
+        last: ""
+        count: 0u64
+    }
+}
+
+priv fn view_test_shots(count: u64) -> Vec<Shot> {
+    let shots: Vec<Shot> = []
+    for i in 0..count {
+        shots.push(Shot {
+            path: "/shots/${i}.png",
+            modified_ms: 1_700_000_000_000 + i.to_i64() * 60_000,
+            w: 400u32,
+            h: 120u32,
+        })
+    }
+    shots
+}
+
+priv fn view_test_picture(index: u64) -> Picture {
+    let id = match ui.ExternalSlot.new((index + 1u64).to_u32()) {
+        .Some(slot) => ui.ImageId.external(slot)
+        .None => ui.ImageId.none()
+    }
+    Picture { id, w: 400u32, h: 120u32 }
+}
+
+priv fn view_test_thread(move paths: Vec<str>) -> Thread {
+    let rows: Vec<Rect> = []
+    let cards: Vec<Picture> = []
+    for i in 0..paths.len() {
+        rows.push(Rect { x: 0, y: 0, w: 400, h: 120 })
+        cards.push(view_test_picture(i))
+    }
+    Thread {
+        paths,
+        options: Options { crop: true, merge: true },
+        w: 400u32,
+        h: 360u32,
+        background: Rgb { r: 255, g: 255, b: 255 },
+        rows,
+        cards,
+    }
+}
+
+priv fn view_test_load(mut app: ViewTestApp, paths: Vec<str>) {
+    let shots: Vec<Shot> = []
+    for i in 0..paths.len() {
+        let path = paths[i].clone()
+        shots.push(Shot {
+            path: path.clone(),
+            modified_ms: 1_700_000_000_000 + i.to_i64() * 60_000,
+            w: 400u32,
+            h: 120u32,
+        })
+        app.state.selection.toggle(path)
+    }
+    app.state.selection.activate(.None)
+    app.state.shots = shots
+    app.state.thread = .Some(view_test_thread(paths.clone()))
+}
+
+priv fn view_test_draw(app: ViewTestApp, mut v: ui.View<Msg>) needs { std.sys.Clock } {
+    draw(app.state, mut v)
+}
+
+priv fn view_test_on(mut app: ViewTestApp, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    app.count += 1u64
+    let copy = msg.clone()
+    app.last = match copy {
+        .Toggle { .. } => "toggle"
+        .Refresh => "refresh"
+        .Quit => "quit"
+        .Help => "help"
+        .CloseHelp => "close_help"
+        .Escape => "escape"
+        .Undo => "undo"
+        .Redo => "redo"
+        .Zoom { .. } => "zoom"
+        .Move { .. } => "move"
+        .Clear => "clear"
+        .Reverse => "reverse"
+        .FlipCrop => "crop"
+        .FlipMerge => "merge"
+        _ => "other"
+    }
+    update(mut app.state, move msg, mut cmds)
+    cmds
+}
+
+priv fn view_test_sync(mut app: ViewTestApp, w: ui.Scene<Msg>) {
+    let key = preview_key()
+    if w.rect_of(key) is .Some(r) {
+        app.state.pane = Pane {
+            x: r.x.to_f64(),
+            y: r.y.to_f64(),
+            w: r.w.to_f64(),
+            h: r.h.to_f64(),
+            scroll: w.scroll_of(key).to_f64(),
+        }
+    }
+}
+
+priv fn view_test_step(mut w: ui.Scene<Msg>, mut app: ViewTestApp) needs { std.sys.Clock } {
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, view_test_draw)
+    view_test_sync(mut app, w)
+}
+
+priv fn view_test_open(mut app: ViewTestApp, width: f32, height: f32) -> ui.Scene<Msg> needs { std.sys.Clock } {
+    let w = ui.Scene.open<Msg>(128u64, width, height)
+    w.prefer(.Instant)
+    view_test_step(mut w, mut app)
+    w
+}
+
+priv fn view_test_key(mut w: ui.Scene<Msg>, mut app: ViewTestApp, key: ui.KeyIn, mods: ui.Mods) needs { std.sys.Clock } {
+    w.input_with(mut app, ui.Input.Key { key, mods }, view_test_draw, view_test_on)
+    view_test_step(mut w, mut app)
+}
+
+test "window draws with no shots" {
+    provide { std.sys.MemFs } {
+        provide { std.sys.Clock.Fixed } {
+            let app = view_test_app(view_test_look(), false)
+            let w = view_test_open(mut app, 1080.0, 760.0)
+            assert app.state.shots.is_empty()
+            let root = ui.key("root")
+            let page = root.child("page")
+            let body = page.child("body")
+            assert w.slab.shown.find(root) is .Some(_)
+            assert w.slab.shown.find(page) is .Some(_)
+            assert w.slab.shown.find(body) is .Some(_)
+            assert w.slab.shown.find(body.child("sidebar")) is .Some(_)
+            assert w.slab.shown.find(body.child("board")) is .Some(_)
+            assert w.slab.shown.find(body.child("sidebar").child("gallery").child("empty")) is .Some(_)
+            let rr = w.rect_of(root) ?? ui.Rect.zero()
+            assert rr.w == 1080.0 && rr.h == 760.0
+        }
+    }
+}
+
+test "digit keys toggle shots and ctrl+z / ctrl+shift+z undo and redo" {
+    provide { std.sys.MemFs } {
+        provide { std.sys.Clock.Fixed } {
+            let app = view_test_app(view_test_look(), false)
+            app.state.shots = view_test_shots(10u64)
+            let w = view_test_open(mut app, 1080.0, 760.0)
+            let digits = ["1", "2", "3", "4", "5", "6", "7", "8", "9", "0"]
+            for i in 0..10u64 {
+                let key = ui.KeyIn.Char { ch: digits[i].byte(0).to_u32() }
+                view_test_key(mut w, mut app, key, ui.Mods {})
+                assert app.last == "toggle"
+                assert app.state.selection.picked.len() == i + 1u64
+                assert app.state.selection.picked[i] == "/shots/${i}.png"
+            }
+            view_test_key(mut w, mut app, .Char { ch: '1' }, ui.Mods {})
+            assert app.last == "toggle"
+            assert app.state.selection.picked.len() == 9u64
+            assert app.state.selection.position("/shots/0.png") is .None
+
+            view_test_key(mut w, mut app, .Char { ch: 'z' }, ui.Mods { cmd: true })
+            assert app.last == "undo"
+            assert app.state.selection.picked.len() == 10u64
+            assert app.state.selection.picked[0] == "/shots/0.png"
+            assert app.state.selection.can_redo()
+
+            view_test_key(mut w, mut app, .Char { ch: 'z' }, ui.Mods { cmd: true })
+            assert app.state.selection.picked.len() == 9u64
+            assert app.state.selection.position("/shots/9.png") is .None
+
+            view_test_key(mut w, mut app, .Char { ch: 'z' }, ui.Mods { cmd: true, shift: true })
+            assert app.last == "redo"
+            assert app.state.selection.picked.len() == 10u64
+            assert app.state.selection.picked[9] == "/shots/9.png"
+        }
+    }
+}
+
+test "question mark opens the shortcuts panel and escape closes it" {
+    provide { std.sys.MemFs } {
+        provide { std.sys.Clock.Fixed } {
+            let app = view_test_app(view_test_look(), false)
+            app.state.shots = view_test_shots(3u64)
+            let w = view_test_open(mut app, 1080.0, 760.0)
+            let help = ui.key("root").child("help")
+            assert w.slab.shown.find(help) is .None
+            view_test_key(mut w, mut app, .Char { ch: '?' }, ui.Mods { shift: true })
+            assert app.last == "help"
+            assert app.state.help
+            assert w.slab.shown.find(help) is .Some(_)
+            view_test_key(mut w, mut app, .Escape, ui.Mods {})
+            assert !app.state.help
+            assert w.slab.shown.find(help) is .None
+        }
+    }
+}
+
+test "ctrl plus, ctrl minus and ctrl zero zoom the preview" {
+    provide { std.sys.MemFs } {
+        provide { std.sys.Clock.Fixed } {
+            let app = view_test_app(view_test_look(), false)
+            view_test_load(mut app, ["/shots/a.png", "/shots/b.png", "/shots/c.png"])
+            let w = view_test_open(mut app, 1080.0, 760.0)
+            assert app.state.zoom == 0.0
+            view_test_key(mut w, mut app, .Char { ch: '=' }, ui.Mods { cmd: true, shift: true })
+            assert app.last == "zoom"
+            let once = app.state.zoom
+            assert once > 0.0
+            view_test_key(mut w, mut app, .Char { ch: '=' }, ui.Mods { cmd: true, shift: true })
+            let twice = app.state.zoom
+            assert twice > once
+            view_test_key(mut w, mut app, .Char { ch: '-' }, ui.Mods { cmd: true })
+            let down = app.state.zoom
+            assert down > 0.0 && down < twice
+            view_test_key(mut w, mut app, .Char { ch: '0' }, ui.Mods { cmd: true })
+            assert app.state.zoom == 0.0
+        }
+    }
+}
+
+test "f5 sends refresh and q sends quit" {
+    provide { std.sys.MemFs } {
+        provide { std.sys.Clock.Fixed } {
+            let app = view_test_app(view_test_look(), false)
+            app.state.shots = view_test_shots(2u64)
+            let w = view_test_open(mut app, 1080.0, 760.0)
+            assert !w.quit
+            view_test_key(mut w, mut app, .F { n: 5u8 }, ui.Mods {})
+            assert app.last == "refresh"
+            assert app.count == 1u64
+            assert app.state.shots.len() == 2u64
+            assert !w.quit
+            view_test_key(mut w, mut app, .Char { ch: 'q' }, ui.Mods {})
+            assert app.last == "quit"
+            assert w.quit
+
+            let shifted = view_test_app(view_test_look(), false)
+            let wq = view_test_open(mut shifted, 1080.0, 760.0)
+            wq.input_with(mut shifted, ui.Input.Key { key: .Char { ch: 'Q' }, mods: ui.Mods { shift: true } },
+                view_test_draw, view_test_on)
+            assert shifted.last == "quit"
+            assert wq.quit
+        }
+    }
+}

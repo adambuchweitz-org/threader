@@ -1,0 +1,18 @@
+namespace threader
+
+/// The whole window, drawn from the state.
+pub fn draw(s: State, mut v: ui.View<Msg>) needs { std.sys.Clock } {
+    let direction: ui.Direction = if s.rtl { .RightToLeft } else { .LeftToRight }
+    let root = v.style(ui.Style { bg: .Some(paint(s.look.panel)), direction })
+    v.stack("root", ui.Box { h: .Fill, style: root }) { mut v =>
+        v.col("page", ui.Box { h: .Fill }) { mut v =>
+            draw_toolbar(s, mut v)
+            v.row("body", ui.Box { h: .Fill }) { mut v =>
+                draw_sidebar(s, mut v)
+                draw_board(s, mut v)
+            }
+        }
+        draw_overlays(s, mut v)
+        bind_keys(s, mut v)
+    }
+}

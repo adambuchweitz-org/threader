@@ -1,0 +1,307 @@
+namespace threader
+
+priv fn jobs_test_solid(w: u32, h: u32, c: Rgb) -> image.Image {
+    let pixels: Vec<u8> = Vec.filled(w.to_u64() * h.to_u64() * 4, 0)
+    let at = 0u64
+    let end = pixels.len()
+    while at < end {
+        pixels[at] = c.r
+        pixels[at + 1] = c.g
+        pixels[at + 2] = c.b
+        pixels[at + 3] = 255
+        at += 4
+    }
+    image.Image { w, h, pixels }
+}
+
+priv fn jobs_test_put(mut img: image.Image, x: u32, y: u32, c: Rgb) {
+    let at = (y.to_u64() * img.w.to_u64() + x.to_u64()) * 4
+    img.pixels[at] = c.r
+    img.pixels[at + 1] = c.g
+    img.pixels[at + 2] = c.b
+    img.pixels[at + 3] = 255
+}
+
+priv fn jobs_test_fill_rect(mut img: image.Image, x: u32, y: u32, w: u32, h: u32, c: Rgb) {
+    let row = y
+    while row < y + h {
+        let col = x
+        while col < x + w {
+            jobs_test_put(mut img, col, row, c)
+            col += 1
+        }
+        row += 1
+    }
+}
+
+priv fn jobs_test_write_png(path: str, img: image.Image) needs { std.sys.Fs } fails { std.sys.IoError, image.Error } {
+    let bytes = image.png_encode(img)?
+    std.sys.Fs.write(path, bytes)?
+}
+
+test "jobs scan decodes a png and fits its thumbnail" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        std.sys.Fs.make_dir_all("/shots")?
+        let paper = Rgb { r: 255, g: 255, b: 255 }
+        let ink = Rgb { r: 0, g: 0, b: 0 }
+        let doc = jobs_test_solid(200, 100, paper)
+        jobs_test_fill_rect(mut doc, 20, 20, 160, 8, ink)
+        jobs_test_fill_rect(mut doc, 20, 45, 160, 8, ink)
+        jobs_test_write_png("/shots/doc.png", doc)?
+        let expected_lines = count_lines(doc)
+        let bench = Bench.new("/out/Threads")
+        let reply = Bench.run(mut bench, .Scan { path: "/shots/doc.png" })
+        let .Scanned { path, lines, thumb } = reply else { assert false; return }
+        assert path == "/shots/doc.png"
+        assert expected_lines == 2
+        assert lines == expected_lines
+        let .Some(small) = thumb else { assert false; return }
+        assert small.w == 200 && small.h == 100
+        assert small.pixels == doc.pixels
+
+        let wide = jobs_test_solid(800, 400, paper)
+        jobs_test_write_png("/shots/wide.png", wide)?
+        let wide_reply = Bench.run(mut bench, .Scan { path: "/shots/wide.png" })
+        let .Scanned { thumb: wide_thumb, .. } = wide_reply else { assert false; return }
+        let .Some(wthumb) = wide_thumb else { assert false; return }
+        assert wthumb.w == 360 && wthumb.h == 180
+
+        let tall = jobs_test_solid(400, 800, paper)
+        jobs_test_write_png("/shots/tall.png", tall)?
+        let tall_reply = Bench.run(mut bench, .Scan { path: "/shots/tall.png" })
+        let .Scanned { thumb: tall_thumb, .. } = tall_reply else { assert false; return }
+        let .Some(tthumb) = tall_thumb else { assert false; return }
+        assert tthumb.w == 180 && tthumb.h == 360
+
+        let strip = jobs_test_solid(1000, 1, paper)
+        jobs_test_write_png("/shots/strip.png", strip)?
+        let strip_reply = Bench.run(mut bench, .Scan { path: "/shots/strip.png" })
+        let .Scanned { thumb: strip_thumb, .. } = strip_reply else { assert false; return }
+        let .Some(sthumb) = strip_thumb else { assert false; return }
+        assert sthumb.w == 360 && sthumb.h == 1
+    }
+}
+
+test "jobs scan reports missing and garbage files" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        std.sys.Fs.make_dir_all("/shots")?
+        std.sys.Fs.write("/shots/garbage.png", std.bytes.of_str("not a png"))?
+        let bench = Bench.new("/out/Threads")
+        for path in ["/shots/missing.png", "/shots/garbage.png"] {
+            let reply = Bench.run(mut bench, .Scan { path: path.clone() })
+            let .Scanned { path: echoed, lines, thumb } = reply else { assert false; return }
+            assert echoed == path
+            assert lines == 0
+            assert thumb.is_none()
+        }
+    }
+}
+
+test "jobs inspect keeps small images and scales huge ones" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        std.sys.Fs.make_dir_all("/shots")?
+        let small = jobs_test_solid(120, 80, Rgb { r: 12, g: 34, b: 56 })
+        jobs_test_write_png("/shots/small.png", small)?
+        let bench = Bench.new("/out/Threads")
+        let small_reply = Bench.run(mut bench, .Inspect { path: "/shots/small.png" })
+        let .Inspected { path, picture } = small_reply else { assert false; return }
+        assert path == "/shots/small.png"
+        let .Some(unchanged) = picture else { assert false; return }
+        assert unchanged.w == 120 && unchanged.h == 80
+        assert unchanged.pixels == small.pixels
+
+        let wide = jobs_test_solid(8192, 10, Rgb { r: 200, g: 100, b: 50 })
+        jobs_test_write_png("/shots/wide.png", wide)?
+        let wide_reply = Bench.run(mut bench, .Inspect { path: "/shots/wide.png" })
+        let .Inspected { picture: wide_picture, .. } = wide_reply else { assert false; return }
+        let .Some(scaled) = wide_picture else { assert false; return }
+        assert scaled.w == 4096 && scaled.h == 5
+
+        let tall = jobs_test_solid(10, 8192, Rgb { r: 50, g: 100, b: 200 })
+        jobs_test_write_png("/shots/tall.png", tall)?
+        let tall_reply = Bench.run(mut bench, .Inspect { path: "/shots/tall.png" })
+        let .Inspected { picture: tall_picture, .. } = tall_reply else { assert false; return }
+        let .Some(tall_scaled) = tall_picture else { assert false; return }
+        assert tall_scaled.w == 5 && tall_scaled.h == 4096
+    }
+}
+
+test "jobs compose returns cards copied from the composed canvas" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        std.sys.Fs.make_dir_all("/shots")?
+        jobs_test_write_png("/shots/a.png", jobs_test_solid(40, 30, Rgb { r: 10, g: 20, b: 30 }))?
+        jobs_test_write_png("/shots/b.png", jobs_test_solid(50, 20, Rgb { r: 200, g: 100, b: 50 }))?
+        let options = Options { crop: false, merge: false }
+        let paths: Vec<str> = []
+        paths.push("/shots/a.png")
+        paths.push("/shots/b.png")
+        let bench = Bench.new("/out/Threads")
+        let reply = Bench.run(mut bench, .Compose { paths: paths.clone(), options })
+        let .Composed { paths: echoed, options: echoed_options, composed, error } = reply else {
+            assert false
+            return
+        }
+        assert echoed.len() == 2
+        assert echoed[0] == "/shots/a.png"
+        assert echoed[1] == "/shots/b.png"
+        assert echoed_options == options
+        assert error.is_none()
+        let .Some(result) = composed else { assert false; return }
+        assert result.rows.len() == 2
+        assert result.cards.len() == result.rows.len()
+        assert result.w == 154 && result.h == 226
+        if bench.current is .Some(current) {
+            assert current.image.w == result.w && current.image.h == result.h
+            let i = 0u64
+            while i < result.rows.len() {
+                let rect = result.rows[i]
+                let card = result.cards[i]
+                assert rect.w > 0 && rect.h > 0
+                assert card.w == rect.w.to_u32()
+                assert card.h == rect.h.to_u32()
+                let row = 0u32
+                while row < card.h {
+                    let col = 0u32
+                    while col < card.w {
+                        let src = ((rect.y.to_u64() + row.to_u64()) * current.image.w.to_u64()
+                            + rect.x.to_u64() + col.to_u64()) * 4
+                        let dst = (row.to_u64() * card.w.to_u64() + col.to_u64()) * 4
+                        assert card.pixels[dst] == current.image.pixels[src]
+                        assert card.pixels[dst + 1] == current.image.pixels[src + 1]
+                        assert card.pixels[dst + 2] == current.image.pixels[src + 2]
+                        assert card.pixels[dst + 3] == current.image.pixels[src + 3]
+                        col += 1
+                    }
+                    row += 1
+                }
+                i += 1
+            }
+        } else {
+            assert false
+        }
+    }
+}
+
+test "jobs compose clears the bench when a file is unreadable" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        std.sys.Fs.make_dir_all("/shots")?
+        jobs_test_write_png("/shots/good.png", jobs_test_solid(20, 10, Rgb { r: 255, g: 255, b: 255 }))?
+        let options = Options { crop: true, merge: true }
+        let bench = Bench.new("/out/Threads")
+        let first_paths: Vec<str> = []
+        first_paths.push("/shots/good.png")
+        let first = Bench.run(mut bench, .Compose { paths: first_paths, options })
+        let .Composed { composed, error, .. } = first else { assert false; return }
+        assert error.is_none()
+        assert composed.is_some()
+        assert bench.current.is_some()
+
+        let paths: Vec<str> = []
+        paths.push("/shots/good.png")
+        paths.push("/shots/missing.png")
+        let reply = Bench.run(mut bench, .Compose { paths: paths.clone(), options })
+        let .Composed { paths: echoed, options: echoed_options, composed, error } = reply else {
+            assert false
+            return
+        }
+        assert echoed.len() == 2
+        assert echoed[0] == paths[0] && echoed[1] == paths[1]
+        assert echoed_options == options
+        assert composed.is_none()
+        let .Some(err) = error else { assert false; return }
+        let named = match err {
+            ComposeError.Unreadable { name } => name == "missing.png",
+            ComposeError.TooLarge => false,
+        }
+        assert named
+        assert bench.current.is_none()
+    }
+}
+
+test "jobs copy encodes the current composition" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let accent = Rgb { r: 0, g: 255, b: 0 }
+        let bench = Bench.new("/out/Threads")
+        let empty_reply = Bench.run(mut bench, .Copy { index: .None, accent })
+        let .Encoded { png: missing } = empty_reply else { assert false; return }
+        assert missing.is_none()
+
+        std.sys.Fs.make_dir_all("/shots")?
+        jobs_test_write_png("/shots/a.png", jobs_test_solid(30, 20, Rgb { r: 240, g: 240, b: 240 }))?
+        let options = Options { crop: false, merge: false }
+        let paths: Vec<str> = []
+        paths.push("/shots/a.png")
+        let composed_reply = Bench.run(mut bench, .Compose { paths, options })
+        let .Composed { composed, .. } = composed_reply else { assert false; return }
+        let .Some(done) = composed else { assert false; return }
+
+        let reply = Bench.run(mut bench, .Copy { index: .Some(0), accent })
+        let .Encoded { png } = reply else { assert false; return }
+        let .Some(bytes) = png else { assert false; return }
+        assert bytes.len() >= 8
+        assert bytes[0] == 0x89 && bytes[1] == 0x50 && bytes[2] == 0x4E && bytes[3] == 0x47
+        assert bytes[4] == 0x0D && bytes[5] == 0x0A && bytes[6] == 0x1A && bytes[7] == 0x0A
+        let decoded = image.decode(bytes, image.Caps.default())?
+        assert decoded.w == done.w && decoded.h == done.h
+    }
+}
+
+test "jobs save reports nothing without a composition" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let bench = Bench.new("/out/Threads")
+        let reply = Bench.run(mut bench, .Save { index: .None, accent: Rgb { r: 255, g: 0, b: 0 } })
+        let .Saved { path, ok } = reply else { assert false; return }
+        assert path == ""
+        assert !ok
+    }
+}
+
+test "jobs save writes the composition into the threads folder" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        std.sys.Fs.make_dir_all("/shots")?
+        jobs_test_write_png("/shots/a.png", jobs_test_solid(30, 20, Rgb { r: 240, g: 240, b: 240 }))?
+        let bench = Bench.new("/out/Threads")
+        let options = Options { crop: false, merge: false }
+        let paths: Vec<str> = []
+        paths.push("/shots/a.png")
+        let composed_reply = Bench.run(mut bench, .Compose { paths, options })
+        let .Composed { composed, .. } = composed_reply else { assert false; return }
+        let .Some(done) = composed else { assert false; return }
+
+        let reply = Bench.run(mut bench, .Save { index: .None, accent: Rgb { r: 0, g: 255, b: 0 } })
+        let .Saved { path, ok } = reply else { assert false; return }
+        assert ok
+        let folder = "/out/Threads"
+        let entries = std.sys.Fs.list(folder)?
+        assert entries.len() == 1
+        let name = entries[0].name
+        assert name.starts_with("Thread-") && name.ends_with(".png")
+        assert path == std.path.join(folder, name)
+        let bytes = std.sys.Fs.read(path)?
+        let decoded = image.decode(bytes, image.Caps.default())?
+        assert decoded.w == done.w && decoded.h == done.h
+    }
+}
+
+test "jobs save reports the attempted path when the threads path is a file" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        std.sys.Fs.make_dir_all("/shots")?
+        std.sys.Fs.make_dir_all("/out")?
+        std.sys.Fs.write("/out/Threads", std.bytes.of_str("blocked"))?
+        jobs_test_write_png("/shots/a.png", jobs_test_solid(30, 20, Rgb { r: 240, g: 240, b: 240 }))?
+        let bench = Bench.new("/out/Threads")
+        let options = Options { crop: false, merge: false }
+        let paths: Vec<str> = []
+        paths.push("/shots/a.png")
+        let composed_reply = Bench.run(mut bench, .Compose { paths, options })
+        let .Composed { composed, .. } = composed_reply else { assert false; return }
+        assert composed.is_some()
+
+        let reply = Bench.run(mut bench, .Save { index: .None, accent: Rgb { r: 0, g: 255, b: 0 } })
+        let .Saved { path, ok } = reply else { assert false; return }
+        assert !ok
+        let folder = "/out/Threads"
+        assert path.starts_with(std.path.join(folder, "Thread-"))
+        assert path.ends_with(".png")
+    }
+}

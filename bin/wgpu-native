@@ -1,0 +1,27 @@
+#!/bin/bash
+set -euo pipefail
+
+# Fetch the wgpu-native release that Blood's ui package renders with on Linux,
+# and write the compiler wrapper that lets Blood find it.
+# Usage: bin/wgpu-native [CLANG [PREFIX]]. Prints the wrapper's path, for BLOOD_CC.
+version=v29.0.1.1
+sha256=95a4d90c071005a98d03eab348beaa6b07e16eb00d1dcdb9f8348f75eb97ec5a
+clang="${1:-clang}"
+prefix="${2:-$HOME/.local/wgpu-native}"
+
+tmp="$(mktemp -d)"
+trap 'rm -rf "$tmp"' EXIT
+curl -fsSL "https://github.com/gfx-rs/wgpu-native/releases/download/$version/wgpu-linux-x86_64-release.zip" -o "$tmp/wgpu.zip"
+echo "$sha256  $tmp/wgpu.zip" | sha256sum -c - >&2
+
+# Only the static library is unpacked, so the app carries wgpu-native itself.
+mkdir -p "$prefix/bin"
+unzip -q -o "$tmp/wgpu.zip" 'include/*' lib/libwgpu_native.a -d "$prefix"
+
+# Blood only accepts headers a wrapper inside the same folder points at.
+cat > "$prefix/bin/wgpu-clang" <<END
+#!/bin/sh
+exec $clang -DUI_LINUX_HAS_WGPU=1 -I"$prefix/include" -L"$prefix/lib" "\$@"
+END
+chmod +x "$prefix/bin/wgpu-clang"
+echo "$prefix/bin/wgpu-clang"

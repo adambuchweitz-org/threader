@@ -1,0 +1,253 @@
+namespace threader
+
+/// The catalog entry's value: either one translation or CLDR plural forms.
+priv enum I18nValue {
+    Text { text: str }
+    Forms { forms: Map<str, str> }
+}
+
+/// One translation plus the language whose catalog provided it, so a counted
+/// string that fell back to English uses English plural rules.
+priv struct I18nEntry {
+    value: I18nValue
+    language: str
+}
+
+/// The active language's merged catalog, compiled into the binary.
+pub struct Catalog {
+    priv language: str
+    priv entries: Map<str, I18nEntry>
+}
+
+/// One registry code on the first line of the file; anything else, or no file, is "en".
+pub fn read_language(path: str) -> str needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => return "en",
+        std.Malformed { .. } => return "en",
+    }
+    let lines = text.split("\n")
+    if lines.is_empty() {
+        return "en"
+    }
+    let code = lines[0].trim()
+    if i18n_valid_language_code(code) {
+        code
+    } else {
+        "en"
+    }
+}
+
+/// `$HOME/.config/omarchy/language`
+pub fn default_language_file() -> str needs { std.sys.Env } {
+    let home = std.sys.Env.var("HOME") ?? "/"
+    std.path.join(home, ".config/omarchy/language")
+}
+
+/// CLDR cardinal plural categories for whole counts, for Omarchy's languages.
+pub fn plural_category(language: str, count: i64) -> str {
+    let n = if count < 0 { -count } else { count }
+    let n10 = n % 10
+    let n100 = n % 100
+    let millions = n != 0 && n % 1000000 == 0
+    let teens = n100 >= 12 && n100 <= 14
+    if language == "ja" || language == "ko" || language == "zh-CN" || language == "zh-TW"
+        || language == "th" || language == "vi" || language == "id" || language == "ms" {
+        return "other"
+    }
+    if language == "hi" || language == "bn" || language == "fa" || language == "si" {
+        return if n <= 1 { "one" } else { "other" }
+    }
+    if language == "fr" || language == "pt-BR" {
+        return if n <= 1 { "one" } else if millions { "many" } else { "other" }
+    }
+    if language == "ca" || language == "es-MX" || language == "it" || language == "pt" {
+        return if n == 1 { "one" } else if millions { "many" } else { "other" }
+    }
+    if language == "fil" {
+        return if n10 == 4 || n10 == 6 || n10 == 9 { "other" } else { "one" }
+    }
+    if language == "is" {
+        return if n10 == 1 && n100 != 11 { "one" } else { "other" }
+    }
+    if language == "cs" || language == "sk" {
+        return if n == 1 { "one" } else if n >= 2 && n <= 4 { "few" } else { "other" }
+    }
+    if language == "pl" {
+        return if n == 1 { "one" } else if n10 >= 2 && n10 <= 4 && !teens { "few" } else { "many" }
+    }
+    if language == "ru" || language == "uk" {
+        return if n10 == 1 && n100 != 11 { "one" } else if n10 >= 2 && n10 <= 4 && !teens { "few" } else { "many" }
+    }
+    if language == "hr" || language == "sr" {
+        return if n10 == 1 && n100 != 11 { "one" } else if n10 >= 2 && n10 <= 4 && !teens { "few" } else { "other" }
+    }
+    if language == "sl" {
+        return if n100 == 1 { "one" } else if n100 == 2 { "two" } else if n100 >= 3 && n100 <= 4 { "few" } else { "other" }
+    }
+    if language == "lt" {
+        return if n100 >= 11 && n100 <= 19 { "other" } else if n10 == 1 { "one" } else if n10 >= 2 { "few" } else { "other" }
+    }
+    if language == "lv" {
+        return if n10 == 0 || (n100 >= 11 && n100 <= 19) { "zero" } else if n10 == 1 { "one" } else { "other" }
+    }
+    if language == "ro" {
+        return if n == 1 { "one" } else if n == 0 || (n100 >= 1 && n100 <= 19) { "few" } else { "other" }
+    }
+    if language == "ar" {
+        if n <= 2 {
+            return if n == 0 { "zero" } else if n == 1 { "one" } else { "two" }
+        }
+        return if n100 >= 3 && n100 <= 10 { "few" } else if n100 >= 11 { "many" } else { "other" }
+    }
+    if language == "he" {
+        return if n == 1 { "one" } else if n == 2 { "two" } else { "other" }
+    }
+    if language == "ga" {
+        return if n == 1 { "one" } else if n == 2 { "two" } else if n >= 3 && n <= 6 { "few" } else if n >= 7 && n <= 10 { "many" } else { "other" }
+    }
+    if n == 1 { "one" } else { "other" }
+}
+
+/// English first, then the base language, then the regional one, each layer
+/// overriding the previous; an entry remembers the language it came from.
+pub fn Catalog.load(language: str) -> Catalog {
+    i18n_load_from_sources(language, bundled_catalogs())
+}
+
+pub fn Catalog.language(c: Catalog) -> str {
+    c.language.clone()
+}
+
+/// The translation, or `source` itself when there is none.
+pub fn Catalog.tr(c: Catalog, source: str) -> str {
+    i18n_lookup_text(c, source, .None) ?? source.clone()
+}
+
+/// A counted string: picks the plural form by the rules of the language the
+/// entry came from (falling back to its "other" form), then replaces "%Ln"
+/// with the count.
+pub fn Catalog.tr_count(c: Catalog, source: str, count: i64) -> str {
+    let text = i18n_lookup_text(c, source, .Some(count)) ?? source.clone()
+    text.replace("%Ln", std.text.show(count))
+}
+
+/// Translates, then replaces "%1" with `arg`.
+pub fn Catalog.tr_arg(c: Catalog, source: str, arg: str) -> str {
+    Catalog.tr(c, source).replace("%1", arg)
+}
+
+/// Arabic, Hebrew, Persian and Urdu codes (with or without a region).
+pub fn is_right_to_left(language: str) -> bool {
+    language == "ar" || language.starts_with("ar-")
+        || language == "he" || language.starts_with("he-")
+        || language == "fa" || language.starts_with("fa-")
+        || language == "ur" || language.starts_with("ur-")
+}
+
+priv fn i18n_load_from_sources(language: str, sources: Vec<(str, str)>) -> Catalog {
+    let entries = Map.new<str, I18nEntry>()
+    let base = i18n_base_language(language)
+    i18n_apply_layer(mut entries, sources, "en")
+    if base != "en" {
+        i18n_apply_layer(mut entries, sources, base)
+    }
+    if language != "en" && language != base {
+        i18n_apply_layer(mut entries, sources, language)
+    }
+    Catalog { language: language.clone(), entries: move entries }
+}
+
+priv fn i18n_apply_layer(mut entries: Map<str, I18nEntry>, sources: Vec<(str, str)>, code: str) {
+    for pair in sources {
+        if pair.0 == code {
+            i18n_apply_json(mut entries, code, pair.1)
+        }
+    }
+}
+
+priv fn i18n_apply_json(mut entries: Map<str, I18nEntry>, code: str, text: str) {
+    let root = std.json.Value.parse(text) catch { std.json.Bad { .. } => return }
+    if root is .Object { keys: keys, values: values } {
+        for i in 0..keys.len() {
+            let key: str = keys.get(i)
+            let value = values.get(i)
+            if value is .Str { value: translated } {
+                if !translated.is_empty() {
+                    entries.insert(key.clone(), I18nEntry {
+                        value: I18nValue.Text { text: translated.clone() },
+                        language: code.clone(),
+                    })
+                }
+            } else if value is .Object { keys: form_keys, values: form_values } {
+                let forms = Map.new<str, str>()
+                for j in 0..form_keys.len() {
+                    let form_key: str = form_keys.get(j)
+                    let form_value = form_values.get(j)
+                    if form_value is .Str { value: text_form } {
+                        if !text_form.is_empty() {
+                            forms.insert(form_key.clone(), text_form.clone())
+                        }
+                    }
+                }
+                entries.insert(key.clone(), I18nEntry {
+                    value: I18nValue.Forms { forms: move forms },
+                    language: code.clone(),
+                })
+            }
+        }
+    }
+}
+
+priv fn i18n_lookup_text(c: Catalog, source: str, count: Option<i64>) -> Option<str> {
+    let .Some(entry) = c.entries.get_view_str(source) else { return .None }
+    if entry.value is .Text { text: text } {
+        return .Some(text.clone())
+    }
+    if entry.value is .Forms { forms: forms } {
+        if count is .Some(n) {
+            let category = plural_category(entry.language, n)
+            if forms.get_view_str(category) is .Some(form) {
+                return .Some(form.to_owned())
+            }
+        }
+        if forms.get_view_str("other") is .Some(other) {
+            return .Some(other.to_owned())
+        }
+    }
+    .None
+}
+
+priv fn i18n_base_language(language: str) -> str {
+    let at = language.find("-") catch { std.NotFound {} => return language.clone() }
+    let base: view str = language[0..at]
+    base.clone()
+}
+
+priv fn i18n_valid_language_code(code: str) -> bool {
+    let n = code.len()
+    if n < 2 || n > 6 {
+        return false
+    }
+    let i: u64 = 0
+    while i < n {
+        let c = code.byte(i)
+        if c < 'a' || c > 'z' {
+            break
+        }
+        i += 1
+    }
+    if i < 2 || i > 3 {
+        return false
+    }
+    if i == n {
+        return true
+    }
+    if code.byte(i) != '-' || n - i != 3 {
+        return false
+    }
+    i18n_ascii_letter(code.byte(i + 1)) && i18n_ascii_letter(code.byte(i + 2))
+}
+
+priv fn i18n_ascii_letter(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+}

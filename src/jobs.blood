@@ -1,0 +1,184 @@
+namespace threader
+
+/// What a worker keeps between jobs: the last composition, which Copy and Save
+/// render from, and the folder saved threads go to.
+pub struct Bench {
+    pub current: Option<Composition>
+    pub folder: str
+}
+
+pub fn Bench.new(folder: str) -> Bench {
+    Bench { current: .None, folder: folder.clone() }
+}
+
+/// Does one job. Never fails: every problem becomes the reply's failure form.
+pub fn Bench.run(mut b: Bench, move job: Job) -> Reply needs { std.sys.Fs, std.sys.Clock } {
+    match job {
+        .Scan { path } => jobs_scan(path),
+        .Inspect { path } => jobs_inspect(path),
+        .Compose { paths, options } => jobs_compose(mut b, move paths, options),
+        .Copy { index, accent } => jobs_copy(b, index, accent),
+        .Save { index, accent } => jobs_save(b, index, accent),
+    }
+}
+
+priv fn jobs_clamp(v: i64, lo: i64, hi: i64) -> i64 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+priv fn jobs_dim(v: u32, scale: f64, max_side: u32) -> u32 {
+    let scaled = std.f64.max(1.0, (v.to_f64() * scale).round()).to_u32()
+    if scaled > max_side { max_side } else if scaled < 1 { 1 } else { scaled }
+}
+
+priv fn jobs_fit_dims(w: u32, h: u32, max_side: u32) -> (u32, u32) {
+    if w <= max_side && h <= max_side { return (w, h) }
+    let sw = max_side.to_f64() / w.to_f64()
+    let sh = max_side.to_f64() / h.to_f64()
+    let scale = if sw < sh { sw } else { sh }
+    (jobs_dim(w, scale, max_side), jobs_dim(h, scale, max_side))
+}
+
+priv fn jobs_resize(source: image.Image, w: u32, h: u32) -> Option<image.Image> {
+    try {
+        .Some(image.resize_with_cap(source, w, h, std.u64.MAX)?)
+    } catch {
+        image.Error.Malformed {} | image.Error.Unsupported {} | image.Error.PixelLimit { .. } => .None
+    }
+}
+
+priv fn jobs_decode(path: str) -> Option<image.Image> needs { std.sys.Fs } {
+    let bytes = std.sys.Fs.read(path) catch { std.sys.IoError { .. } => return .None }
+    let caps = image.Caps { max_pixels: 100_000_000, max_chunks: std.u64.MAX }
+    try {
+        .Some(image.decode(bytes, caps)?)
+    } catch {
+        image.Error.Malformed {} | image.Error.Unsupported {} | image.Error.PixelLimit { .. } => .None
+    }
+}
+
+priv fn jobs_scan(path: str) -> Reply needs { std.sys.Fs } {
+    let decoded = match jobs_decode(path) {
+        .Some(img) => img,
+        .None => return Reply.Scanned { path: path.clone(), lines: 0, thumb: .None },
+    }
+    let lines = count_lines(decoded)
+    let (tw, th) = jobs_fit_dims(decoded.w, decoded.h, 360)
+    let thumb: Option<image.Image> = if tw == decoded.w && th == decoded.h {
+        .Some(decoded)
+    } else {
+        jobs_resize(decoded, tw, th)
+    }
+    Reply.Scanned { path: path.clone(), lines, thumb }
+}
+
+priv fn jobs_inspect(path: str) -> Reply needs { std.sys.Fs } {
+    let decoded = match jobs_decode(path) {
+        .Some(img) => img,
+        .None => return Reply.Inspected { path: path.clone(), picture: .None },
+    }
+    let (tw, th) = jobs_fit_dims(decoded.w, decoded.h, 4096)
+    let picture: Option<image.Image> = if tw == decoded.w && th == decoded.h {
+        .Some(decoded)
+    } else {
+        jobs_resize(decoded, tw, th)
+    }
+    Reply.Inspected { path: path.clone(), picture }
+}
+
+priv fn jobs_crop_card(img: image.Image, rect: Rect) -> image.Image {
+    let iw = img.w.to_i64()
+    let ih = img.h.to_i64()
+    let x0 = jobs_clamp(rect.x.to_i64(), 0, iw)
+    let y0 = jobs_clamp(rect.y.to_i64(), 0, ih)
+    let x1 = jobs_clamp(rect.x.to_i64() + rect.w.to_i64(), 0, iw)
+    let y1 = jobs_clamp(rect.y.to_i64() + rect.h.to_i64(), 0, ih)
+    let cw = if x1 > x0 { x1 - x0 } else { 0 }
+    let ch = if y1 > y0 { y1 - y0 } else { 0 }
+    let pixels: Vec<u8> = Vec.with_capacity(cw.to_u64() * ch.to_u64() * 4)
+    let row = 0i64
+    while row < ch {
+        let from = ((y0 + row) * iw * 4 + x0 * 4).to_u64()
+        pixels.push_bytes(img.pixels.view_range(from, from + cw.to_u64() * 4))
+        row += 1
+    }
+    image.Image { w: cw.to_u32(), h: ch.to_u32(), pixels }
+}
+
+priv fn jobs_cards(img: image.Image, rows: [Rect]) -> Vec<image.Image> {
+    let cards: Vec<image.Image> = []
+    for rect in rows {
+        let card = jobs_crop_card(img, rect)
+        let (tw, th) = jobs_fit_dims(card.w, card.h, 16384)
+        if tw == card.w && th == card.h {
+            cards.push(card)
+        } else {
+            match jobs_resize(card, tw, th) {
+                .Some(fitted) => cards.push(fitted),
+                .None => cards.push(card),
+            }
+        }
+    }
+    cards
+}
+
+priv fn jobs_compose(mut b: Bench, move paths: Vec<str>, options: Options) -> Reply needs { std.sys.Fs } {
+    let result: Result<Composition, ComposeError> = try {
+        .Ok(compose_files(paths, options)?)
+    } catch {
+        err => .Err(err)
+    }
+    match result {
+        .Ok(composition) => {
+            let cards = jobs_cards(composition.image, composition.rows)
+            let composed = Composed {
+                w: composition.image.w,
+                h: composition.image.h,
+                background: composition.background,
+                rows: composition.rows.clone(),
+                cards,
+            }
+            b.current = .Some(composition)
+            Reply.Composed { paths, options, composed: .Some(composed), error: .None }
+        }
+        .Err(error) => {
+            b.current = .None
+            Reply.Composed { paths, options, composed: .None, error: .Some(error) }
+        }
+    }
+}
+
+priv fn jobs_copy(b: Bench, index: Option<u64>, accent: Rgb) -> Reply {
+    if b.current is .Some(current) {
+        let rendered = highlighted(current, index, accent)
+        let encoded: Option<Vec<u8>> = try {
+            .Some(image.png_encode(rendered)?)
+        } catch {
+            image.Error.Malformed {} | image.Error.Unsupported {} | image.Error.PixelLimit { .. } => .None
+        }
+        Reply.Encoded { png: encoded }
+    } else {
+        Reply.Encoded { png: .None }
+    }
+}
+
+priv fn jobs_save(b: Bench, index: Option<u64>, accent: Rgb) -> Reply needs { std.sys.Fs, std.sys.Clock } {
+    if b.current is .Some(current) {
+        let rendered = highlighted(current, index, accent)
+        let folder = b.folder
+        let wall = std.sys.Clock.wall()
+        let name = thread_file_name(wall.ns / 1_000_000)
+        let attempted = std.path.join(folder, name)
+        let saved: Result<str, SaveError> = try {
+            .Ok(save_png(rendered, folder, name)?)
+        } catch {
+            err => .Err(err)
+        }
+        match saved {
+            .Ok(path) => Reply.Saved { path, ok: true },
+            .Err(_) => Reply.Saved { path: attempted, ok: false },
+        }
+    } else {
+        Reply.Saved { path: "", ok: false }
+    }
+}

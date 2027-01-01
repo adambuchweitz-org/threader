@@ -1,0 +1,223 @@
+namespace threader
+
+priv fn preview_close(a: f64, b: f64) -> bool {
+    std.f64.abs(a - b) <= 0.00001
+}
+
+priv fn preview_card(w: i32, h: i32) -> Rect {
+    Rect { x: 0, y: 0, w, h }
+}
+
+priv fn preview_drag(grabbed: u64, destination: u64, pointer_y: f64) -> Drag {
+    Drag {
+        grabbed,
+        destination,
+        origin_x: 0.0,
+        origin_y: 0.0,
+        pointer_x: 0.0,
+        pointer_y,
+        scroll_start: 0.0,
+        settling: false,
+    }
+}
+
+test "gap clamps between 10 and 20" {
+    let rows = [preview_card(400, 100), preview_card(400, 100), preview_card(400, 100)]
+    assert preview_close(Preview.of(rows, 600.0, 90.0, 1.0).gap, 10.0)
+    assert preview_close(Preview.of(rows, 600.0, 110.0, 1.0).gap, 16.0)
+    assert preview_close(Preview.of(rows, 600.0, 130.0, 1.0).gap, 20.0)
+}
+
+test "fit ratio is 1 when everything fits" {
+    let rows = [preview_card(400, 200)]
+    assert fit_ratio(rows, 1000.0, 600.0) == 1.0
+}
+
+test "fit ratio shrinks tall cards and is limited by width" {
+    let tall = [preview_card(400, 1000)]
+    assert preview_close(fit_ratio(tall, 2000.0, 600.0), 0.576)
+    let wide = [preview_card(400, 100)]
+    assert preview_close(fit_ratio(wide, 500.0, 1000.0), 0.8)
+}
+
+test "fit ratio uses the 18 px floor when cards cannot fit" {
+    let rows = [preview_card(400, 100), preview_card(400, 100), preview_card(400, 100)]
+    assert preview_close(fit_ratio(rows, 2000.0, 80.0), 0.18)
+    assert preview_close(fit_ratio(rows, 220.0, 80.0), 0.1)
+}
+
+test "an empty preview has no slots and does not trap" {
+    let p = Preview.of([], 500.0, 400.0, 0.0)
+    assert p.slots.is_empty()
+    assert preview_close(p.ratio, 1.0)
+    assert preview_close(p.stack_h, 0.0)
+    assert preview_close(p.paper_w, 1.0)
+    assert preview_close(fit_ratio([], 500.0, 400.0), 1.0)
+}
+
+test "preview slots stack with the gap and short cards keep an 18 px slot" {
+    let rows = [preview_card(400, 100), preview_card(400, 10)]
+    let p = Preview.of(rows, 600.0, 400.0, 1.0)
+    assert preview_close(p.ratio, 1.0)
+    assert preview_close(p.gap, 20.0)
+    assert preview_close(p.paper_w, 400.0)
+    assert preview_close(p.content_w, 600.0)
+    assert preview_close(p.content_h, 400.0)
+    assert preview_close(p.stack_x, 100.0)
+    assert preview_close(p.stack_y, 131.0)
+    assert preview_close(p.stack_h, 138.0)
+    assert p.slots.len() == 2
+    assert preview_close(p.slots[0].y, 0.0)
+    assert preview_close(p.slots[0].h, 100.0)
+    assert preview_close(p.slots[0].card_h, 100.0)
+    assert preview_close(p.slots[0].inset, 0.0)
+    assert preview_close(p.slots[1].y, 120.0)
+    assert preview_close(p.slots[1].h, 18.0)
+    assert preview_close(p.slots[1].card_h, 10.0)
+    assert preview_close(p.slots[1].inset, 4.0)
+}
+
+test "a stacked column taller than the pane starts at the top padding" {
+    let rows = [preview_card(400, 100), preview_card(400, 10)]
+    let p = Preview.of(rows, 300.0, 100.0, 1.0)
+    assert preview_close(p.stack_h, 138.0)
+    assert preview_close(p.stack_y, 12.0)
+    assert preview_close(p.content_w, 580.0)
+    assert preview_close(p.content_h, 162.0)
+}
+
+test "explicit zoom overrides the fit ratio" {
+    let rows = [preview_card(400, 1000)]
+    let fit = fit_ratio(rows, 800.0, 400.0)
+    let p = Preview.of(rows, 800.0, 400.0, 2.0)
+    assert preview_close(p.ratio, 2.0)
+    assert preview_close(p.paper_w, 800.0)
+    assert preview_close(p.slots[0].h, 2000.0)
+    assert p.ratio != fit
+    let fitted = Preview.of(rows, 800.0, 400.0, 0.0)
+    assert preview_close(fitted.ratio, fit)
+}
+
+test "zoom steps clamp between 0.01 and 3" {
+    assert preview_close(zoomed(1.0, 0.001), 0.01)
+    assert preview_close(zoomed(1.0, 3.0), 3.0)
+    assert preview_close(zoomed(2.0, 2.0), 3.0)
+    assert preview_close(zoomed(0.5, 1.5), 0.75)
+}
+
+test "dragging down targets later slots and stops there" {
+    let rows = [preview_card(400, 100), preview_card(400, 100), preview_card(400, 100)]
+    let p = Preview.of(rows, 600.0, 400.0, 1.0)
+    assert preview_close(p.gap, 20.0)
+    assert p.track(preview_drag(0, 0, 100.0), 0.0) == 1
+    assert p.track(preview_drag(0, 0, 250.0), 0.0) == 2
+}
+
+test "dragging up picks the first matching slot" {
+    let rows = [preview_card(400, 100), preview_card(400, 100), preview_card(400, 100)]
+    let p = Preview.of(rows, 600.0, 400.0, 1.0)
+    assert p.track(preview_drag(2, 2, -250.0), 0.0) == 0
+}
+
+test "tracking accounts for scroll movement since the press" {
+    let rows = [preview_card(400, 100), preview_card(400, 100), preview_card(400, 100)]
+    let p = Preview.of(rows, 600.0, 400.0, 1.0)
+    let drag = Drag {
+        grabbed: 0,
+        destination: 0,
+        origin_x: 2.5,
+        origin_y: 0.0,
+        pointer_x: 12.5,
+        pointer_y: 50.0,
+        scroll_start: 100.0,
+        settling: false,
+    }
+    assert preview_close(drag.dx(), 10.0)
+    assert preview_close(drag.dy(200.0), 150.0)
+    assert p.track(drag, 200.0) == 1
+    assert p.track(drag, 100.0) == 0
+}
+
+test "settling and stale drags keep the old destination" {
+    let rows = [preview_card(400, 100), preview_card(400, 100), preview_card(400, 100)]
+    let p = Preview.of(rows, 600.0, 400.0, 1.0)
+    let settled = Drag {
+        grabbed: 0,
+        destination: 1,
+        origin_x: 0.0,
+        origin_y: 0.0,
+        pointer_x: 0.0,
+        pointer_y: 500.0,
+        scroll_start: 0.0,
+        settling: true,
+    }
+    assert p.track(settled, 0.0) == 1
+    assert p.track(preview_drag(9, 1, 500.0), 0.0) == 1
+}
+
+test "shift moves the dragged card and its neighbors" {
+    let down = preview_drag(0, 2, 0.0)
+    assert down.shift(0) == 2
+    assert down.shift(1) == -1
+    assert down.shift(2) == -1
+    let up = preview_drag(2, 0, 0.0)
+    assert up.shift(2) == -2
+    assert up.shift(1) == 1
+    assert up.shift(0) == 1
+    let still = preview_drag(1, 1, 0.0)
+    assert still.shift(0) == 0
+    assert still.shift(1) == 0
+    assert still.shift(2) == 0
+    let one = preview_drag(1, 2, 0.0)
+    assert one.shift(0) == 0
+    assert one.shift(1) == 1
+    assert one.shift(2) == -1
+}
+
+test "offset follows unequal card heights down and up" {
+    let rows = [preview_card(400, 100), preview_card(400, 40), preview_card(400, 60)]
+    let p = Preview.of(rows, 600.0, 400.0, 1.0)
+    let down = preview_drag(0, 2, 0.0)
+    assert preview_close(p.offset(down, 0), 140.0)
+    assert preview_close(p.offset(down, 1), -120.0)
+    assert preview_close(p.offset(down, 2), -120.0)
+    let up = preview_drag(2, 0, 0.0)
+    assert preview_close(p.offset(up, 2), -180.0)
+    assert preview_close(p.offset(up, 0), 80.0)
+    assert preview_close(p.offset(up, 1), 80.0)
+    assert preview_close(p.offset(preview_drag(1, 1, 0.0), 0), 0.0)
+    assert preview_close(p.offset(preview_drag(0, 9, 0.0), 0), 0.0)
+}
+
+test "autoscroll is zero mid-pane and pushes inward at the edges" {
+    assert preview_close(autoscroll(200.0, 400.0), 0.0)
+    assert preview_close(autoscroll(20.0, 400.0), -4.0)
+    assert preview_close(autoscroll(380.0, 400.0), 4.0)
+    assert preview_close(autoscroll(-100.0, 400.0), -16.0)
+    assert preview_close(autoscroll(500.0, 400.0), 16.0)
+}
+
+test "card corner clamps to 12 and respects the zoom floor" {
+    assert preview_close(card_corner(100.0, 100.0, 0.5), 12.0)
+    assert preview_close(card_corner(20.0, 40.0, 0.5), 9.0)
+    assert preview_close(card_corner(100.0, 100.0, 1.0), 18.0)
+    assert preview_close(card_corner(40.0, 40.0, 0.25), 10.0)
+}
+
+test "connector width and outline thickness clamp at their edges" {
+    assert preview_close(connector_width(112.0), 2.0)
+    assert preview_close(connector_width(336.0), 3.0)
+    assert preview_close(connector_width(1120.0), 5.0)
+    assert preview_close(outline_thickness(80.0), 2.0)
+    assert preview_close(outline_thickness(320.0), 4.0)
+    assert preview_close(outline_thickness(800.0), 6.0)
+}
+
+test "far_enough uses a five pixel radius" {
+    assert !far_enough(0.0, 0.0, 0.0, 0.0)
+    assert !far_enough(0.0, 0.0, 3.0, 3.0)
+    assert far_enough(0.0, 0.0, 3.0, 4.0)
+    assert far_enough(5.0, 5.0, 2.0, 1.0)
+    assert !far_enough(0.0, 0.0, 0.0, 4.999)
+    assert far_enough(0.0, 0.0, 0.0, 5.0)
+}

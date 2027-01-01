@@ -1,0 +1,161 @@
+namespace threader
+
+/// Opaque color from an sRGB triple.
+pub fn paint(c: Rgb) -> ui.Color {
+    ui.Color.srgb(c.r, c.g, c.b, 1.0)
+}
+
+/// sRGB color at `alpha` (0 to 1).
+pub fn paint_alpha(c: Rgb, alpha: f64) -> ui.Color {
+    ui.Color.srgb(c.r, c.g, c.b, alpha.to_f32())
+}
+
+/// A text style: face slot from `s.faces`, size in points, color.
+pub fn text_style(mut v: ui.View<Msg>, face: u8, size: f64, color: Rgb) -> ui.StyleId {
+    v.style(ui.Style {
+        font: ui.Font.sized(size.to_f32(), face)
+        color: .Some(paint(color))
+    })
+}
+
+/// The icon's texture at its own size, or an equally sized gap while it is not loaded.
+pub fn glyph(mut v: ui.View<Msg>, s: State, key: str, icon: Icon, tint: Rgb) {
+    let pts = icon.points().to_f32()
+    let size = ui.Size { w: pts, h: pts }
+    match s.glyphs.lookup(Glyph { icon, tint }) {
+        .Some(picture) => { v.image(key, size, picture.id) }
+        .None => { v.spacer(key, .Fixed { pt: pts }, .Fixed { pt: pts }) }
+    }
+    v.decorative()
+}
+
+/// The old QML `Action` component (Main.qml lines 115-157): a flat button with an icon, a
+/// label, or both.
+pub struct Action {
+    pub key: str
+    pub icon: Option<Icon>
+    pub text: str
+    pub hint: str
+    pub tint: Rgb
+    pub surface: Option<Rgb>
+    pub outlined: bool
+    pub enabled: bool
+    pub min_w: f64
+    pub h: f64
+    pub face: u8
+}
+
+priv fn widgets_overlay(look: Look, tint: Rgb, hovered: bool) -> (Rgb, f64) {
+    if look.themed {
+        (tint, if hovered { 0.07 } else { 0.13 })
+    } else {
+        (Rgb { r: 0x0d, g: 0x27, b: 0x50 }, if hovered { 16.0 / 255.0 } else { 33.0 / 255.0 })
+    }
+}
+
+priv fn widgets_state_fill(look: Look, surface: Rgb, tint: Rgb, hovered: bool) -> ui.Color {
+    let (color, opacity) = widgets_overlay(look, tint, hovered)
+    paint(surface.mix(color, opacity))
+}
+
+priv fn widgets_translucent_fill(look: Look, tint: Rgb, hovered: bool) -> ui.Color {
+    let (color, opacity) = widgets_overlay(look, tint, hovered)
+    paint_alpha(color, opacity)
+}
+
+pub fn action(mut v: ui.View<Msg>, s: State, a: Action, move msg: Msg) {
+    let has_text = !a.text.is_empty()
+    let ink = if a.enabled { a.tint } else { s.look.disabled_ink }
+    let hover_bg: ui.Color = if a.enabled {
+        match a.surface {
+            .Some(fill) => widgets_state_fill(s.look, fill, a.tint, true),
+            .None => widgets_translucent_fill(s.look, a.tint, true),
+        }
+    } else {
+        ui.Color.clear()
+    }
+    let pressed_bg: ui.Color = if a.enabled {
+        match a.surface {
+            .Some(fill) => widgets_state_fill(s.look, fill, a.tint, false),
+            .None => widgets_translucent_fill(s.look, a.tint, false),
+        }
+    } else {
+        ui.Color.clear()
+    }
+    let style = v.style(ui.Style {
+        bg: match a.surface {
+            .Some(fill) => .Some(paint(fill)),
+            .None => .None,
+        }
+        hover_bg: if a.enabled { .Some(hover_bg) } else { .None }
+        pressed_bg: if a.enabled { .Some(pressed_bg) } else { .None }
+        border: if a.outlined { .Some(paint(s.look.line)) } else { .None }
+        border_w: if a.outlined { 1.0 } else { 0.0 }
+        radius: 10.0
+    })
+    let min_w = std.f64.max(32.0, a.min_w).to_f32()
+    let pad = if has_text {
+        ui.Insets { left: 8.0, top: 0.0, right: 8.0, bottom: 0.0 }
+    } else {
+        ui.Insets.zero()
+    }
+    v.row(a.key, ui.Box {
+        w: .Hug
+        h: .Fixed { pt: a.h.to_f32() }
+        min_w
+        gap: 9.0
+        align: .Center
+        justify: .Center
+        pad
+        style
+    }) { mut v =>
+        if a.icon is .Some(icon) {
+            glyph(mut v, s, "icon", icon, ink)
+        }
+        if has_text {
+            v.text("text", a.text, text_style(mut v, a.face, 14.0, ink))
+        }
+    }
+    if a.enabled {
+        v.on_click(move msg)
+    }
+    if !has_text && !a.hint.is_empty() {
+        v.describe_label(a.hint)
+    }
+}
+
+/// The old QML `Toggle` component (lines 159-181): label, then a 35x21 switch.
+pub fn toggle(mut v: ui.View<Msg>, s: State, key: str, label: str, checked: bool, label_color: Rgb, move msg: Msg) {
+    let label_style = text_style(mut v, s.faces.regular, 14.0, label_color)
+    let track_style = v.style(ui.Style {
+        bg: .Some(paint(if checked { s.look.accent } else { s.look.toggle_off }))
+        radius: 11.0
+    })
+    let knob_style = v.style(ui.Style {
+        bg: .Some(paint(if checked { s.look.accent_text } else { s.look.panel }))
+        radius: 8.0
+    })
+    let knob_x = if checked { 17.0 } else { 3.0 }
+    // The label takes a whole number of points and the track sits 5 pt down, so the
+    // switch lands on whole pixels and its edges stay crisp.
+    let label_w = std.f32.ceil(v.measure_text(label, ui.Font.sized(14.0, s.faces.regular)))
+    v.row(key, ui.Box { w: .Hug, h: .Fixed { pt: 32.0 }, gap: 18.0, align: .Center }) { mut v =>
+        v.text_box("label", label, .Fixed { pt: label_w }, .Hug, label_style)
+        v.col("track_slot", ui.Box {
+            w: .Hug
+            h: .Fill
+            pad: ui.Insets { left: 0.0, top: 5.0, right: 0.0, bottom: 0.0 }
+        }) { mut v =>
+            v.stack("track", ui.Box { w: .Fixed { pt: 35.0 }, h: .Fixed { pt: 21.0 }, style: track_style }) { mut v =>
+                v.col("knob_slot", ui.Box {
+                    w: .Fill
+                    h: .Fill
+                    pad: ui.Insets { left: knob_x, top: 3.0, right: 0.0, bottom: 0.0 }
+                }) { mut v =>
+                    v.rect("knob", ui.Box { w: .Fixed { pt: 15.0 }, h: .Fixed { pt: 15.0 }, style: knob_style })
+                }
+            }
+        }
+    }
+    v.on_click(move msg)
+}

@@ -1,0 +1,625 @@
+namespace threader
+
+const MARGIN: i32 = 20
+const GAP: i32 = 32
+const OUTER: i32 = 32
+const PIXEL_LIMIT: u64 = 100_000_000
+
+@derive(Copy, Eq)
+pub struct Rect {
+    pub x: i32
+    pub y: i32
+    pub w: i32
+    pub h: i32
+}
+
+@derive(Eq)
+pub enum ComposeError {
+    TooLarge
+    Unreadable { name: str }
+}
+
+/// What `compose` tidies: `crop` trims the window chrome the shots share,
+/// `merge` folds rows that one shot repeats from the shot above it.
+@derive(Copy, Eq)
+pub struct Options {
+    pub crop: bool
+    pub merge: bool
+}
+
+pub struct Composition {
+    pub image: image.Image
+    pub rows: Vec<Rect>
+    pub background: Rgb
+}
+
+@derive(Copy, Eq)
+priv struct ComposeRgba {
+    r: u8
+    g: u8
+    b: u8
+    a: u8
+}
+
+@derive(Copy)
+priv struct ComposeAnalysis {
+    bounds: Rect
+    paper: Rgb
+    uniform: bool
+    recurring: bool
+}
+
+@derive(Copy)
+priv struct ComposeShot {
+    bounds: Rect
+    paper: Rgb
+    uniform: bool
+    recurring: bool
+}
+
+@derive(Copy)
+priv struct ComposeRowSpan {
+    a: i32
+    b: i32
+}
+
+priv fn compose_abs_i32(v: i32) -> i32 {
+    if v < 0 { -v } else { v }
+}
+
+priv fn compose_max3_i32(a: i32, b: i32, c: i32) -> i32 {
+    if a >= b && a >= c { a } else if b >= c { b } else { c }
+}
+
+priv fn compose_max3_u8(a: u8, b: u8, c: u8) -> u8 {
+    if a >= b && a >= c { a } else if b >= c { b } else { c }
+}
+
+priv fn compose_diff_components(r: u8, g: u8, b: u8, c: Rgb) -> i32 {
+    let dr = compose_abs_i32(r.to_i32() - c.r.to_i32())
+    let dg = compose_abs_i32(g.to_i32() - c.g.to_i32())
+    let db = compose_abs_i32(b.to_i32() - c.b.to_i32())
+    compose_max3_i32(dr, dg, db)
+}
+
+priv fn compose_diff_rgba_rgb(p: ComposeRgba, c: Rgb) -> i32 {
+    compose_diff_components(p.r, p.g, p.b, c)
+}
+
+priv fn compose_pixel_at(img: image.Image, x: i32, y: i32) -> ComposeRgba {
+    let at = (y.to_u64() * img.w.to_u64() + x.to_u64()) * 4
+    ComposeRgba { r: img.pixels[at], g: img.pixels[at + 1], b: img.pixels[at + 2], a: img.pixels[at + 3] }
+}
+
+priv fn compose_set_pixel(mut img: image.Image, x: i32, y: i32, color: Rgb) {
+    let at = (y.to_u64() * img.w.to_u64() + x.to_u64()) * 4
+    let px = img.pixels.view_of_mut()
+    px[at] = color.r
+    px[at + 1] = color.g
+    px[at + 2] = color.b
+    px[at + 3] = 255
+}
+
+priv fn compose_is_paper(img: image.Image, x: i32, y: i32, paper: Rgb) -> bool {
+    compose_diff_rgba_rgb(compose_pixel_at(img, x, y), paper) <= 8
+}
+
+priv fn compose_median_channel(edge: [ComposeRgba], which: u8) -> u8 {
+    let values: Vec<u8> = []
+    for p in edge {
+        let v = match which {
+            0 => p.r
+            1 => p.g
+            _ => p.b
+        }
+        values.push(v)
+    }
+    values.sort()
+    values[values.len() / 2]
+}
+
+priv fn compose_analyze(img: image.Image, crop: bool) -> ComposeAnalysis {
+    let w = img.w.to_i32()
+    let h = img.h.to_i32()
+    let edge: Vec<ComposeRgba> = []
+    let w1 = (img.w - 1).to_u64()
+    let h1 = (img.h - 1).to_u64()
+    let i = 0u64
+    while i < 64 {
+        let x = (i * w1 / 63).to_i32()
+        let y = (i * h1 / 63).to_i32()
+        edge.push(compose_pixel_at(img, x, 0))
+        edge.push(compose_pixel_at(img, x, h - 1))
+        edge.push(compose_pixel_at(img, 0, y))
+        edge.push(compose_pixel_at(img, w - 1, y))
+        i += 1
+    }
+    let paper = Rgb { r: compose_median_channel(edge, 0), g: compose_median_channel(edge, 1), b: compose_median_channel(edge, 2) }
+    let uniform_count = 0u64
+    for p in edge {
+        if p.a == 255 && compose_diff_rgba_rgb(p, paper) <= 8 { uniform_count += 1 }
+    }
+    let uniform = uniform_count >= 180
+    let recurring = false
+    if !uniform {
+        let counts: Map<Rgb, u64> = Map.new()
+        let best = edge.len() / 4
+        for p in edge {
+            if p.a != 255 { continue }
+            let key = Rgb { r: p.r, g: p.g, b: p.b }
+            let count = (counts.lookup(key) ?? 0) + 1
+            counts.insert(key, count)
+            if count > best {
+                paper = key
+                recurring = true
+                best = count
+            }
+        }
+    }
+    let bounds = Rect { x: 0, y: 0, w, h }
+    if crop && uniform {
+        let left = w
+        let right = -1
+        let top = h
+        let bottom = -1
+        let y = 0
+        while y < h {
+            let row = y.to_u64() * img.w.to_u64() * 4
+            let x = 0
+            while x < w {
+                let at = row + x.to_u64() * 4
+                let r = img.pixels[at]
+                let g = img.pixels[at + 1]
+                let b = img.pixels[at + 2]
+                let a = img.pixels[at + 3]
+                if compose_diff_components(r, g, b, paper) <= 8 || a == 0 {
+                    x += 1
+                    continue
+                }
+                if x < left { left = x }
+                if x > right { right = x }
+                if y < top { top = y }
+                bottom = y
+                x += 1
+            }
+            y += 1
+        }
+        if right >= left {
+            bounds = Rect { x: left, y: top, w: right - left + 1, h: bottom - top + 1 }
+        }
+    }
+    ComposeAnalysis { bounds, paper, uniform, recurring }
+}
+
+priv fn compose_diff_at(img: image.Image, at: u64, paper: Rgb) -> i32 {
+    compose_diff_components(img.pixels[at], img.pixels[at + 1], img.pixels[at + 2], paper)
+}
+
+priv fn compose_row_span(img: image.Image, y: i32, left: i32, right: i32, paper: Rgb) -> ComposeRowSpan {
+    let row = y.to_u64() * img.w.to_u64() * 4
+    let a = left
+    let b = right
+    while a <= b {
+        let at = row + a.to_u64() * 4
+        if compose_diff_at(img, at, paper) <= 8 { a += 1 } else { break }
+    }
+    while b >= a {
+        let at = row + b.to_u64() * 4
+        if compose_diff_at(img, at, paper) <= 8 { b -= 1 } else { break }
+    }
+    ComposeRowSpan { a, b }
+}
+
+priv fn compose_scan_rows(img: image.Image, bounds: Rect, paper: Rgb) -> Vec<ComposeRowSpan> {
+    let rows: Vec<ComposeRowSpan> = []
+    if bounds.w <= 0 || bounds.h <= 0 { return rows }
+    let left = bounds.x
+    let right = bounds.x + bounds.w - 1
+    let y = bounds.y
+    let end = bounds.y + bounds.h
+    while y < end {
+        rows.push(compose_row_span(img, y, left, right, paper))
+        y += 1
+    }
+    rows
+}
+
+priv fn compose_span_len(span: ComposeRowSpan) -> i32 {
+    if span.b >= span.a { span.b - span.a + 1 } else { 0 }
+}
+
+priv fn compose_same_row(a_img: image.Image, a_y: i32, a_span: ComposeRowSpan, b_img: image.Image, b_y: i32, b_span: ComposeRowSpan) -> bool {
+    let len = compose_span_len(a_span)
+    if len != compose_span_len(b_span) { return false }
+    if len <= 0 { return true }
+    let a_row = a_y.to_u64() * a_img.w.to_u64() * 4
+    let b_row = b_y.to_u64() * b_img.w.to_u64() * 4
+    let j = 0
+    while j < len {
+        let aa = a_row + (a_span.a + j).to_u64() * 4
+        let ba = b_row + (b_span.a + j).to_u64() * 4
+        if a_img.pixels[aa] != b_img.pixels[ba]
+            || a_img.pixels[aa + 1] != b_img.pixels[ba + 1]
+            || a_img.pixels[aa + 2] != b_img.pixels[ba + 2]
+            || a_img.pixels[aa + 3] != b_img.pixels[ba + 3] {
+            return false
+        }
+        j += 1
+    }
+    true
+}
+
+priv fn compose_merge_overlap(
+    previous_img: image.Image,
+    previous: ComposeShot,
+    next_img: image.Image,
+    next: ComposeShot,
+) -> Option<Rect> {
+    if !previous.uniform || !next.uniform || previous.paper != next.paper { return .None }
+    let before = compose_scan_rows(previous_img, previous.bounds, previous.paper)
+    let after = compose_scan_rows(next_img, next.bounds, next.paper)
+    while !before.is_empty() && compose_span_len(before[before.len() - 1]) == 0 {
+        let _ = before.try_pop()
+    }
+    let start = 0u64
+    while start < after.len() && compose_span_len(after[start]) == 0 { start += 1 }
+    let after_remaining = after.len() - start
+    let max_n = if before.len() < after_remaining { before.len() } else { after_remaining }
+    let n_try = max_n.to_i64()
+    while n_try >= 12 {
+        let n = n_try.to_u64()
+        let ink = 0u64
+        let changes = 0u64
+        let matched = true
+        let i = 0u64
+        while i < n {
+            let ar = after[start + i]
+            let bi = before.len() - n + i
+            if !compose_same_row(
+                next_img,
+                next.bounds.y + (start + i).to_i32(),
+                ar,
+                previous_img,
+                previous.bounds.y + bi.to_i32(),
+                before[bi],
+            ) {
+                matched = false
+                break
+            }
+            if compose_span_len(ar) > 0 { ink += 1 }
+            if i > 0 {
+                let prev_ar = after[start + i - 1]
+                if !compose_same_row(
+                    next_img,
+                    next.bounds.y + (start + i).to_i32(),
+                    ar,
+                    next_img,
+                    next.bounds.y + (start + i - 1).to_i32(),
+                    prev_ar,
+                ) {
+                    changes += 1
+                }
+            }
+            i += 1
+        }
+        if matched && ink >= 10 && changes >= 6 {
+            let cut = start + n
+            while cut < after.len() && compose_span_len(after[cut]) == 0 { cut += 1 }
+            if cut < after.len() {
+                let shifted = cut.to_i32()
+                return .Some(Rect {
+                    x: next.bounds.x,
+                    y: next.bounds.y + shifted,
+                    w: next.bounds.w,
+                    h: next.bounds.h - shifted,
+                })
+            }
+            return .None
+        }
+        n_try -= 1
+    }
+    .None
+}
+
+priv fn compose_extent(img: image.Image, x: i32, y: i32, dx: i32, dy: i32, paper: Rgb, limit: i32) -> i32 {
+    let n = 0
+    while n < limit && !compose_is_paper(img, x + n * dx, y + n * dy, paper) { n += 1 }
+    n
+}
+
+priv fn compose_clean_window_frame(mut img: image.Image, paper: Rgb) {
+    let limit: i32 = 32
+    let w = img.w.to_i32()
+    let h = img.h.to_i32()
+    if w < 2 * limit || h < 2 * limit { return }
+    let corner = compose_pixel_at(img, 0, 0)
+    let corner_rgb = Rgb { r: corner.r, g: corner.g, b: corner.b }
+    let corner_pixels = [corner, compose_pixel_at(img, w - 1, 0), compose_pixel_at(img, 0, h - 1), compose_pixel_at(img, w - 1, h - 1)]
+    for p in corner_pixels {
+        if compose_diff_rgba_rgb(p, paper) <= 16 || compose_diff_rgba_rgb(p, corner_rgb) > 16 { return }
+    }
+    let frame_height: i32 = 2
+    let sample_xs: [i32; 3] = [w / 4, w / 2, 3 * w / 4]
+    for x in sample_xs {
+        if compose_diff_rgba_rgb(compose_pixel_at(img, x, 0), paper) <= 16
+            || compose_diff_rgba_rgb(compose_pixel_at(img, x, 2), paper) > 8 {
+            return
+        }
+        if compose_diff_rgba_rgb(compose_pixel_at(img, x, 1), paper) <= 8 { frame_height = 1 }
+    }
+    let xs: [i32; 2] = [0, w - 1]
+    let ys: [i32; 2] = [0, h - 1]
+    for x in xs {
+        for y in ys {
+            let across_x = if x != 0 { -1 } else { 1 }
+            let down_y = if y != 0 { -1 } else { 1 }
+            let depth = 0
+            while depth < limit {
+                let px = x + depth * across_x
+                let py = y + depth * down_y
+                if compose_is_paper(img, px, py, paper) { break }
+                if depth > 0 {
+                    let side_across = compose_is_paper(img, px - across_x, py, paper)
+                    let side_down = compose_is_paper(img, px, py - down_y, paper)
+                    if side_across && side_down { break }
+                }
+                depth += 1
+            }
+            if depth == limit { continue }
+            let i = 0
+            while i < depth {
+                let diag_x = x + i * across_x
+                let diag_y = y + i * down_y
+                let length_across = compose_extent(img, diag_x, diag_y, across_x, 0, paper, limit)
+                let bound_across = if length_across == limit { depth - i } else { length_across }
+                let j = 1
+                while j < bound_across {
+                    compose_set_pixel(mut img, diag_x + j * across_x, diag_y, paper)
+                    j += 1
+                }
+                let length_down = compose_extent(img, diag_x, diag_y, 0, down_y, paper, limit)
+                let bound_down = if length_down == limit { depth - i } else { length_down }
+                j = 1
+                while j < bound_down {
+                    compose_set_pixel(mut img, diag_x, diag_y + j * down_y, paper)
+                    j += 1
+                }
+                compose_set_pixel(mut img, diag_x, diag_y, paper)
+                i += 1
+            }
+        }
+    }
+    let row = 0
+    while row < frame_height {
+        let x = 0
+        while x < w {
+            compose_set_pixel(mut img, x, row, paper)
+            x += 1
+        }
+        row += 1
+    }
+}
+
+priv fn compose_draw_shadow(mut img: image.Image, card: Rect, background: Rgb) {
+    let scale = std.f64.clamp(card.w.to_f64() / 560.0, 1.0, 2.5)
+    let gray = (background.r.to_u64() * 11 + background.g.to_u64() * 16 + background.b.to_u64() * 5) / 32
+    let dark = gray < 128
+    let value = compose_max3_u8(background.r, background.g, background.b)
+    let color = if value < 24 { Rgb { r: 255, g: 255, b: 255 } } else { Rgb { r: 0, g: 0, b: 0 } }
+    let alpha = if value < 24 { 3u8 } else if dark { 14u8 } else { 9u8 }
+    let layer = 1u64
+    while layer <= 10 {
+        let spread = layer.to_f64() * scale
+        raster_fill_rounded(
+            mut img,
+            card.x.to_f64() - spread,
+            card.y.to_f64() - 0.8 * spread,
+            card.w.to_f64() + 2.0 * spread,
+            card.h.to_f64() + 2.0 * spread,
+            18.0 + spread,
+            color,
+            alpha,
+            Rect { x: card.x + 18, y: card.y + 18, w: card.w - 36, h: card.h - 36 },
+        )
+        layer += 1
+    }
+}
+
+priv fn compose_is_full_bounds(bounds: Rect, img: image.Image) -> bool {
+    bounds.x == 0 && bounds.y == 0 && bounds.w == img.w.to_i32() && bounds.h == img.h.to_i32()
+}
+
+priv fn compose_probe_caps() -> image.Caps {
+    image.Caps { max_pixels: std.u64.MAX, max_chunks: std.u64.MAX }
+}
+
+priv fn compose_decode_caps() -> image.Caps {
+    image.Caps { max_pixels: PIXEL_LIMIT, max_chunks: std.u64.MAX }
+}
+
+priv fn compose_file_name(path: str) -> str {
+    std.path.file_name(path) ?? path.clone()
+}
+
+pub fn compose_files(paths: [str], options: Options) -> Composition needs { std.sys.Fs } fails { ComposeError } {
+    let images: Vec<image.Image> = []
+    let pixels = 0u64
+    for path in paths {
+        let name = compose_file_name(path)
+        let bytes = std.sys.Fs.read(path) catch { _ => fail ComposeError.Unreadable { name: name.clone() } }
+        let header = match image.probe(bytes, compose_probe_caps()) {
+            .Some(h) => h,
+            .None => fail ComposeError.Unreadable { name: name.clone() },
+        }
+        let count = header.w.to_u64() * header.h.to_u64()
+        pixels += count
+        if pixels > PIXEL_LIMIT { fail ComposeError.TooLarge }
+        let decoded = image.decode(bytes, compose_decode_caps()) catch { _ => fail ComposeError.Unreadable { name: name.clone() } }
+        if decoded.w != header.w || decoded.h != header.h { fail ComposeError.Unreadable { name: name.clone() } }
+        images.push(move decoded)
+    }
+    compose(move images, options)?
+}
+
+pub fn compose(move shots: Vec<image.Image>, options: Options) -> Composition fails { ComposeError } {
+    if shots.is_empty() {
+        return Composition {
+            image: image.Image { w: 0, h: 0, pixels: [] },
+            rows: [],
+            background: Rgb { r: 238, g: 243, b: 249 },
+        }
+    }
+    let n = shots.len()
+    let metas: Vec<ComposeShot> = []
+    let i = 0u64
+    while i < n {
+        let a = compose_analyze(shots[i], options.crop)
+        metas.push(ComposeShot { bounds: a.bounds, paper: a.paper, uniform: a.uniform, recurring: a.recurring })
+        i += 1
+    }
+    if options.merge {
+        let j = 1u64
+        while j < n {
+            if compose_merge_overlap(shots[j - 1], metas[j - 1], shots[j], metas[j]) is .Some(changed) {
+                metas[j].bounds = changed
+            }
+            j += 1
+        }
+    }
+    let max_bounds_w = 0i64
+    let content_height = 0i64
+    i = 0
+    while i < n {
+        let bounds = metas[i].bounds
+        let bw = bounds.w.to_i64()
+        if bw > max_bounds_w { max_bounds_w = bw }
+        content_height += bounds.h.to_i64() + 2 * MARGIN.to_i64()
+        if i > 0 { content_height += GAP.to_i64() }
+        i += 1
+    }
+    let card_width = max_bounds_w + 2 * MARGIN.to_i64()
+    let width = card_width + 2 * OUTER.to_i64()
+    let height = content_height + 2 * OUTER.to_i64()
+    if width <= 0 || height <= 0 { fail ComposeError.TooLarge }
+    if width > PIXEL_LIMIT.to_i64() || height > PIXEL_LIMIT.to_i64() / width { fail ComposeError.TooLarge }
+    let canvas_w = width.to_u32()
+    let canvas_h = height.to_u32()
+
+    let has_uniform = false
+    for s in metas {
+        if s.uniform { has_uniform = true }
+    }
+    let paper = metas[0].paper
+    let best = 0u64
+    i = 0
+    while i < n {
+        let candidate = metas[i].paper
+        let count = 0u64
+        let j = 0u64
+        while j < n {
+            let eligible = if has_uniform { metas[j].uniform } else { metas[j].recurring }
+            if eligible && metas[j].paper == candidate { count += 1 }
+            j += 1
+        }
+        if count > best {
+            best = count
+            paper = candidate
+        }
+        i += 1
+    }
+    let background = if best > 0 { paper } else { Rgb { r: 238, g: 243, b: 249 } }
+    let connector = if (background.r.to_u32() * 11 + background.g.to_u32() * 16 + background.b.to_u32() * 5) / 32 < 128 {
+        Rgb { r: 177, g: 185, b: 198 }
+    } else {
+        Rgb { r: 52, g: 66, b: 96 }
+    }
+
+    let npix = canvas_w.to_u64() * canvas_h.to_u64()
+    let pixels: Vec<u8> = Vec.filled(npix * 4, 0)
+    let at = 0u64
+    while at < npix * 4 {
+        pixels[at] = background.r
+        pixels[at + 1] = background.g
+        pixels[at + 2] = background.b
+        pixels[at + 3] = 255
+        at += 4
+    }
+    let canvas = image.Image { w: canvas_w, h: canvas_h, pixels }
+    let rows: Vec<Rect> = []
+    let y = OUTER
+    i = 0
+    while i < n {
+        if i > 0 { y += GAP }
+        let card = Rect { x: OUTER, y, w: card_width.to_i32(), h: metas[i].bounds.h + 2 * MARGIN }
+        compose_draw_shadow(mut canvas, card, background)
+        if i > 0 {
+            raster_fill_rect(mut canvas, (width.to_f64() - 5.0) / 2.0, (y - GAP).to_f64(), 5.0, GAP.to_f64(), connector, 255)
+        }
+        raster_fill_rounded(
+            mut canvas,
+            card.x.to_f64(),
+            card.y.to_f64(),
+            card.w.to_f64(),
+            card.h.to_f64(),
+            18.0,
+            metas[i].paper,
+            255,
+            Rect { x: 0, y: 0, w: 0, h: 0 },
+        )
+        if options.crop && compose_is_full_bounds(metas[i].bounds, shots[i]) {
+            compose_clean_window_frame(mut shots[i], metas[i].paper)
+        }
+        let bounds = metas[i].bounds
+        raster_blit(mut canvas, card.x + MARGIN, card.y + MARGIN, shots[i], bounds.x, bounds.y, bounds.w, bounds.h)
+        rows.push(card)
+        y += card.h
+        i += 1
+    }
+    Composition { image: canvas, rows, background }
+}
+
+pub fn count_lines(shot: image.Image) -> u64 {
+    let analysis = compose_analyze(shot, false)
+    if !analysis.uniform { return 0 }
+    let spans = compose_scan_rows(shot, analysis.bounds, analysis.paper)
+    let count = 0u64
+    let last = -10i64
+    let i = 0u64
+    while i < spans.len() {
+        if compose_span_len(spans[i]) * 4 < 12 {
+            i += 1
+            continue
+        }
+        if i.to_i64() - last > 3 { count += 1 }
+        last = i.to_i64()
+        i += 1
+    }
+    count
+}
+
+priv fn compose_clone_image(img: image.Image) -> image.Image {
+    image.Image { w: img.w, h: img.h, pixels: img.pixels.clone() }
+}
+
+pub fn highlighted(c: Composition, index: Option<u64>, accent: Rgb) -> image.Image {
+    let idx = match index {
+        .Some(i) => i,
+        .None => return compose_clone_image(c.image),
+    }
+    if idx >= c.rows.len() { return compose_clone_image(c.image) }
+    let card = c.rows[idx]
+    let out = image.Image { w: c.image.w, h: c.image.h, pixels: c.image.pixels.clone() }
+    let thickness = std.f64.clamp(card.w.to_f64() / 80.0, 2.0, 6.0)
+    let half = thickness / 2.0
+    raster_stroke_rounded(
+        mut out,
+        card.x.to_f64() - half,
+        card.y.to_f64() - half,
+        card.w.to_f64() + 2.0 * half,
+        card.h.to_f64() + 2.0 * half,
+        18.0 + half,
+        thickness,
+        accent,
+    )
+    out
+}
