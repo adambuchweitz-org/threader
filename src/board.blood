@@ -1,0 +1,372 @@
+namespace threader
+
+const BOARD_SIDEBAR_W: f64 = 200.0
+/// The toolbar and the line under it.
+const BOARD_ABOVE: f64 = 73.0
+/// How far the drag handle sits to the left of its card.
+const BOARD_GRIP_REACH: f64 = 42.0
+const BOARD_GLIDE: motion.Spring = motion.Spring { duration: 0.15, bounce: 0.0 }
+
+/// The preview's scroll node, whose rect and offset the engine reads back.
+pub fn preview_key() -> ui.Id {
+    ui.key("root").child("page").child("body").child("board").child("pane").child("preview")
+}
+
+/// The preview board: everything right of the gallery and under the toolbar.
+pub fn draw_board(s: State, mut v: ui.View<Msg>) {
+    let board = s.board()
+    let w = std.f64.max(0.0, v.width().to_f64() - BOARD_SIDEBAR_W)
+    let h = std.f64.max(0.0, v.height().to_f64() - BOARD_ABOVE)
+    let wrapped = board_wrapped(s, mut v, w)
+    let top = if wrapped { 84.0 } else { 48.0 }
+    let pane_h = std.f64.max(0.0, h - top - 8.0)
+    let preview = s.preview_in(w, pane_h)
+    let dots = board_dots(w, h, paint(board.dots))
+    let surface = v.style(ui.Style { bg: .Some(paint(board.color)), clip_children: true })
+    v.stack("board", ui.Box { w: .Fill, h: .Fill, style: surface }) { mut v =>
+        v.tris(dots.view_of())
+        v.rect("away", ui.Box.fill())
+        v.on_click(.Activate { index: .None })
+        board_options(s, mut v, board, wrapped)
+        board_actions(s, mut v, board)
+        v.col("pane", ui.Box { pad: board_inset(0.0, top) }) { mut v =>
+            v.scroll("preview", ui.Box { h: .Fixed { pt: pane_h.to_f32() } }) { mut v =>
+                board_thread(s, mut v, board, preview, w)
+            }
+        }
+        if s.selection.picked.is_empty() { board_hint(s, mut v) }
+        if s.thread.is_some() { board_zoom(s, mut v, preview.ratio) }
+    }
+}
+
+priv fn board_inset(left: f64, top: f64) -> ui.Insets {
+    ui.Insets {
+        left: std.f64.max(0.0, left).to_f32(),
+        top: std.f64.max(0.0, top).to_f32(),
+        right: 0.0,
+        bottom: 0.0,
+    }
+}
+
+/// A box that puts its content at a point inside the stack that holds it.
+priv fn board_at(x: f64, y: f64) -> ui.Box {
+    ui.Box { w: .Hug, h: .Hug, pad: board_inset(x, y) }
+}
+
+priv fn board_fixed(w: f64, h: f64, style: ui.StyleId) -> ui.Box {
+    ui.Box { w: .Fixed { pt: w.to_f32() }, h: .Fixed { pt: h.to_f32() }, style }
+}
+
+priv fn board_mark(x: f64, y: f64, w: f64, h: f64) -> ui.Rect {
+    ui.Rect.new(x.to_f32(), y.to_f32(), std.f64.max(0.0, w).to_f32(), std.f64.max(0.0, h).to_f32())
+}
+
+/// One small square every 32 points, centered on the board.
+priv fn board_dots(w: f64, h: f64, ink: ui.Color) -> Vec<ui.engine.TriInst> {
+    let dots: Vec<ui.engine.TriInst> = []
+    let size: f32 = 1.2
+    let y = (h / 2.0) % 32.0
+    while y < h {
+        let x = (w / 2.0) % 32.0
+        while x < w {
+            let left = x.to_f32()
+            let top = y.to_f32()
+            let right = left + size
+            let bottom = top + size
+            dots.push(ui.engine.tri_inst(left, top, right, top, right, bottom, ink, ink, ink, 1.0, ui.engine.NO_CLIP, 0))
+            dots.push(ui.engine.tri_inst(left, top, right, bottom, left, bottom, ink, ink, ink, 1.0, ui.engine.NO_CLIP, 0))
+            x += 32.0
+        }
+        y += 32.0
+    }
+    dots
+}
+
+priv fn board_count_label(s: State) -> str {
+    s.words.tr_arg("%1 selected", "${s.selection.picked.len()}")
+}
+
+/// The options drop under the actions when the two rows do not fit side by side.
+priv fn board_wrapped(s: State, mut v: ui.View<Msg>, board_w: f64) -> bool {
+    let medium = ui.Font.sized(14.0, s.faces.medium)
+    let regular = ui.Font.sized(14.0, s.faces.regular)
+    let count = v.measure_text(board_count_label(s), ui.Font.sized(16.0, s.faces.bold)).to_f64()
+    let clear = std.f64.max(32.0, v.measure_text(s.words.tr("Clear"), medium).to_f64() + 16.0)
+    let reverse = Icon.ArrowDownUp.points() + 9.0 + v.measure_text(s.words.tr("Reverse"), medium).to_f64() + 16.0
+    let crop = v.measure_text(s.words.tr("Auto crop"), regular).to_f64() + 53.0
+    let merge = v.measure_text(s.words.tr("Merge overlaps"), regular).to_f64() + 53.0
+    count + 12.0 + clear + 12.0 + reverse + crop + 26.0 + merge + 65.0 > board_w
+}
+
+priv fn board_actions(s: State, mut v: ui.View<Msg>, board: Board) {
+    let count = s.selection.picked.len()
+    v.row("actions", ui.Box { w: .Hug, gap: 12.0, align: .Center, pad: board_inset(24.0, 16.0) }) { mut v =>
+        v.text("count", board_count_label(s), text_style(mut v, s.faces.bold, 16.0, board.foreground))
+        action(mut v, s, Action {
+            key: "clear",
+            icon: .None,
+            text: s.words.tr("Clear"),
+            hint: "",
+            tint: board.secondary,
+            surface: .None,
+            outlined: false,
+            enabled: count > 0,
+            min_w: 0.0,
+            h: 32.0,
+            face: s.faces.medium,
+        }, .Clear)
+        action(mut v, s, Action {
+            key: "reverse",
+            icon: .Some(.ArrowDownUp),
+            text: s.words.tr("Reverse"),
+            hint: "",
+            tint: board.secondary,
+            surface: .None,
+            outlined: false,
+            enabled: count > 1,
+            min_w: 0.0,
+            h: 32.0,
+            face: s.faces.medium,
+        }, .Reverse)
+    }
+}
+
+priv fn board_options(s: State, mut v: ui.View<Msg>, board: Board, wrapped: bool) {
+    let place = if wrapped {
+        ui.Box { gap: 26.0, pad: board_inset(24.0, 52.0) }
+    } else {
+        ui.Box { gap: 26.0, justify: .End, pad: ui.Insets { left: 0.0, top: 16.0, right: 24.0, bottom: 0.0 } }
+    }
+    v.row("options", place) { mut v =>
+        toggle(mut v, s, "autoCrop", s.words.tr("Auto crop"), s.options.crop, board.foreground, .FlipCrop)
+        toggle(mut v, s, "merge", s.words.tr("Merge overlaps"), s.options.merge, board.foreground, .FlipMerge)
+    }
+}
+
+priv fn board_hint(s: State, mut v: ui.View<Msg>) {
+    v.col("hint", ui.Box { h: .Fill, gap: 8.0, align: .Center, justify: .Center }) { mut v =>
+        v.text("title", s.words.tr("Select screenshots in reading order"), text_style(mut v, s.faces.bold, 16.0, s.look.ink))
+        v.text("more", s.words.tr("Click again to remove one."), text_style(mut v, s.faces.regular, 14.0, s.look.muted))
+    }
+}
+
+priv fn board_zoom_action(s: State, key: str, icon: Icon, hint: str) -> Action {
+    Action {
+        key: key.clone(),
+        icon: .Some(icon),
+        text: "",
+        hint: hint.clone(),
+        tint: s.look.muted,
+        surface: .None,
+        outlined: false,
+        enabled: true,
+        min_w: 0.0,
+        h: 32.0,
+        face: s.faces.semibold,
+    }
+}
+
+priv fn board_zoom(s: State, mut v: ui.View<Msg>, ratio: f64) {
+    let fill = if s.look.themed { paint(s.look.canvas) } else { paint_alpha(Rgb { r: 0xed, g: 0xf3, b: 0xfa }, 238.0 / 255.0) }
+    let plate = v.style(ui.Style { bg: .Some(fill), radius: 10.0 })
+    let corner = ui.Box {
+        h: .Fill,
+        align: .End,
+        justify: .End,
+        pad: ui.Insets { left: 0.0, top: 0.0, right: 14.0, bottom: 18.0 },
+    }
+    v.row("zoomAt", corner) { mut v =>
+        v.row("zoom", ui.Box { w: .Hug, h: .Fixed { pt: 34.0 }, gap: 4.0, align: .Center, style: plate }) { mut v =>
+            action(mut v, s, board_zoom_action(s, "zoomOut", .Minus, s.words.tr("Zoom out")), .Zoom { factor: 0.8 })
+            let percent = std.f64.round(ratio * 100.0).to_i64()
+            v.text("ratio", "${percent}%", text_style(mut v, s.faces.mono_medium, 14.0, s.look.muted))
+            action(mut v, s, board_zoom_action(s, "zoomIn", .Plus, s.words.tr("Zoom in")), .Zoom { factor: 1.25 })
+            action(mut v, s, board_zoom_action(s, "fit", .Scan, s.words.tr("Zoom to fit")), .Zoom { factor: 0.0 })
+        }
+    }
+}
+
+/// The scrolling sheet the cards sit on: the pane's size, or taller.
+priv fn board_thread(s: State, mut v: ui.View<Msg>, board: Board, preview: Preview, pane_w: f64) {
+    // The sheet's own coordinates stay left to right: every card is placed by hand.
+    let sheet = v.style(ui.Style { direction: .LeftToRight })
+    v.stack("sheet", board_fixed(pane_w, preview.content_h, sheet)) { mut v =>
+        v.rect("away", ui.Box.fill())
+        v.on_click(.Activate { index: .None })
+        let .Some(thread) = s.thread else { return }
+        if thread.cards.len() != preview.slots.len() { return }
+        let current: Option<u64> = if thread.paths == s.selection.picked { s.selection.active_index() } else { .None }
+        let lifted: Option<u64> = if s.drag is .Some(drag) { .Some(drag.grabbed) } else { .None }
+        // Later cards paint over earlier ones; the outlined card and then the
+        // lifted one go last so they sit on top.
+        for index in 0..preview.slots.len() {
+            if current == .Some(index) || lifted == .Some(index) { continue }
+            board_card(s, mut v, board, preview, thread, index, false)
+        }
+        if current is .Some(index) && lifted != .Some(index) {
+            board_card(s, mut v, board, preview, thread, index, true)
+            board_arrows(s, mut v, preview, index)
+        }
+        if lifted is .Some(index) && index < preview.slots.len() {
+            board_landing(s, mut v, preview, index)
+            board_card(s, mut v, board, preview, thread, index, current == .Some(index))
+        }
+    }
+}
+
+/// Where the lifted card will land.
+priv fn board_landing(s: State, mut v: ui.View<Msg>, preview: Preview, index: u64) {
+    let .Some(drag) = s.drag else { return }
+    if drag.settling { return }
+    let slot = preview.slots[index]
+    let corner = card_corner(preview.paper_w, slot.card_h, preview.ratio)
+    let style = v.style(ui.Style {
+        bg: .Some(paint_alpha(s.look.accent, 20.0 / 255.0)),
+        border: .Some(paint_alpha(s.look.accent, 0.4)),
+        border_w: 1.0,
+        radius: corner.to_f32(),
+        animate: true,
+        transition: .Curve(BOARD_GLIDE),
+    })
+    v.col("landingAt", board_at(preview.stack_x, preview.stack_y + slot.y + preview.offset(drag, index))) { mut v =>
+        v.rect("landing", board_fixed(preview.paper_w, slot.h, style))
+        v.decorative()
+    }
+}
+
+priv fn board_card(s: State, mut v: ui.View<Msg>, board: Board, preview: Preview, thread: Thread, index: u64, current: bool) {
+    let slot = preview.slots[index]
+    let w = preview.paper_w
+    let h = slot.card_h
+    let corner = card_corner(w, h, preview.ratio)
+    let held = if s.drag is .Some(drag) { drag.grabbed == index && !drag.settling } else { false }
+    let moved_x = if s.drag is .Some(drag) && held { drag.dx() } else { 0.0 }
+    let moved_y = if s.drag is .Some(drag) {
+        if held { drag.dy(s.pane.scroll) } else { preview.offset(drag, index) }
+    } else {
+        0.0
+    }
+    // The group is the card plus the strip its drag handle needs on the left,
+    // and is as tall as the handle when the card is shorter.
+    let grip_h = std.f64.min(32.0, h + preview.gap)
+    let above = std.f64.max(0.0, (grip_h - h) / 2.0)
+    let group_w = w + BOARD_GRIP_REACH
+    let group_h = h + above * 2.0
+    let x = preview.stack_x + moved_x - BOARD_GRIP_REACH
+    let y = preview.stack_y + slot.y + slot.inset + moved_y - above
+    let group = v.style(ui.Style {
+        scale: if held { 1.025 } else { 1.0 },
+        anchor_x: ((BOARD_GRIP_REACH + w / 2.0) / group_w).to_f32(),
+        // Cards glide only around a drag; a zoom or a new thread lands at once.
+        animate: s.drag.is_some() && !held,
+        transition: if held { .Snap } else { .Curve(BOARD_GLIDE) },
+    })
+    let pane_x = s.pane.x
+    let pane_y = s.pane.y
+    v.col("at-${thread.paths[index]}", board_at(x, y)) { mut v =>
+        v.stack("card", board_fixed(group_w, group_h, group)) { mut v =>
+            board_card_marks(s, mut v, board, preview, index, held, current, above)
+            let clip = v.style(ui.Style { clip_children: true, radius: corner.to_f32() })
+            v.col("shotAt", board_at(BOARD_GRIP_REACH, above)) { mut v =>
+                v.stack("shot", board_fixed(w, h, clip)) { mut v =>
+                    v.image("pixels", ui.Size { w: w.to_f32(), h: h.to_f32() }, thread.cards[index].id)
+                }
+            }
+            v.col("bodyAt", board_at(BOARD_GRIP_REACH - 14.0, above)) { mut v =>
+                v.rect("body", board_fixed(w + 14.0, h, ui.StyleId.none()))
+                v.on_drag({ ev => board_pick_up(ev, index, pane_x, pane_y) })
+            }
+            v.col("gripAt", board_at(0.0, above + (h - grip_h) / 2.0)) { mut v =>
+                v.row("grip", ui.Box { w: .Fixed { pt: 28.0 }, h: .Fixed { pt: grip_h.to_f32() }, align: .Center, justify: .Center }) { mut v =>
+                    glyph(mut v, s, "dots", .GripVertical, board.secondary)
+                }
+                v.on_drag({ ev => board_pick_up(ev, index, pane_x, pane_y) })
+            }
+        }
+    }
+}
+
+/// The card's connector to the one above, its shadow and its outline: flat
+/// marks painted under the card, which may reach outside the group.
+priv fn board_card_marks(s: State, mut v: ui.View<Msg>, board: Board, preview: Preview, index: u64, held: bool, current: bool, above: f64) {
+    let slot = preview.slots[index]
+    let w = preview.paper_w
+    let h = slot.card_h
+    let corner = card_corner(w, h, preview.ratio)
+    let left = BOARD_GRIP_REACH
+    if index > 0 && s.drag.is_none() {
+        let previous = preview.slots[index - 1]
+        let thick = connector_width(w)
+        let reach = preview.gap + previous.inset
+        let _ = v.paint_rect(ui.PaintRect {
+            at: board_mark(left + (w - thick) / 2.0, above - slot.inset - reach - 0.5, thick, reach + slot.inset + 1.0),
+            fill: paint(board.secondary),
+        })
+    }
+    let (shade, opacity) = board.shadow(held)
+    for layer in 1..=10u64 {
+        let spread = layer.to_f64() * (if held { 1.6 } else { 1.0 })
+        let _ = v.paint_rect(ui.PaintRect {
+            at: board_mark(left - spread, above - spread * 0.8, w + spread * 2.0, h + spread * 2.0),
+            fill: paint_alpha(shade, opacity),
+            radius: (corner + spread).to_f32(),
+        })
+    }
+    if current {
+        let thick = outline_thickness(w)
+        let _ = v.paint_rect(ui.PaintRect {
+            at: board_mark(left - thick, above - thick, w + thick * 2.0, h + thick * 2.0),
+            fill: ui.Color.clear(),
+            radius: (corner + thick).to_f32(),
+            border_w: thick.to_f32(),
+            border_color: paint(s.look.accent),
+        })
+    }
+}
+
+/// A press on a card or its handle, as the drag messages in pane coordinates.
+priv fn board_pick_up(ev: ui.DragEvent, index: u64, pane_x: f64, pane_y: f64) -> Option<Msg> {
+    match ev.kind {
+        .Start => .Some(.Press { index, x: ev.start_x.to_f64() - pane_x, y: ev.start_y.to_f64() - pane_y }),
+        .Move => .Some(.Drag { x: ev.x.to_f64() - pane_x, y: ev.y.to_f64() - pane_y }),
+        .End => .Some(.Release),
+        .Cancel => .Some(.DragCancel),
+    }
+}
+
+priv fn board_arrow(s: State, key: str, icon: Icon, enabled: bool) -> Action {
+    Action {
+        key: key.clone(),
+        icon: .Some(icon),
+        text: "",
+        hint: "",
+        tint: s.look.ink,
+        surface: .None,
+        outlined: false,
+        enabled,
+        min_w: 0.0,
+        h: 32.0,
+        face: s.faces.semibold,
+    }
+}
+
+/// The up and down buttons beside the outlined card.
+priv fn board_arrows(s: State, mut v: ui.View<Msg>, preview: Preview, index: u64) {
+    let count = preview.slots.len()
+    if count < 2 || s.reordering() || s.busy() { return }
+    let slot = preview.slots[index]
+    let top = slot.y + slot.inset
+    let within = std.f64.max(-top, std.f64.min(slot.card_h / 2.0 - 32.0, preview.stack_h - top - 64.0))
+    let plate = v.style(ui.Style {
+        bg: .Some(paint(s.look.panel)),
+        border: .Some(paint(s.look.line)),
+        border_w: 1.0,
+        radius: 10.0,
+    })
+    v.col("arrowsAt", board_at(preview.stack_x + preview.paper_w + 20.0, preview.stack_y + top + within)) { mut v =>
+        v.col("arrows", ui.Box { w: .Fixed { pt: 33.0 }, h: .Fixed { pt: 64.0 }, align: .Center, style: plate }) { mut v =>
+            action(mut v, s, board_arrow(s, "up", .ArrowUp, index > 0), .Move { index, delta: -1 })
+            action(mut v, s, board_arrow(s, "down", .ArrowDown, index + 1 < count), .Move { index, delta: 1 })
+        }
+    }
+}

@@ -1,0 +1,232 @@
+namespace threader
+
+priv fn solid_image(w: u32, h: u32, r: u8, g: u8, b: u8) -> image.Image {
+    let pixels: Vec<u8> = []
+    for _ in 0..w.to_u64() * h.to_u64() {
+        pixels.push(r)
+        pixels.push(g)
+        pixels.push(b)
+        pixels.push(255)
+    }
+    image.Image { w, h, pixels }
+}
+
+priv fn write_shot(folder: str, name: str, w: u32, h: u32, mtime_ms: i64) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError, image.Error } {
+    let bytes = image.png_encode(solid_image(w, h, 10, 20, 30))?
+    let path = std.path.join(folder, name)
+    std.sys.Fs.write(path, bytes)?
+    set_mtime(path, mtime_ms)?
+    bytes
+}
+
+priv fn set_mtime(path: str, mtime_ms: i64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let when = std.time.Timestamp { ns: mtime_ms * 1_000_000 }
+    std.sys.Fs.set_times(path, .Omit, .At { value: when })?
+}
+
+test "recent shots lists ten newest images first" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/shots")?
+        for i in 0..12u64 {
+            write_shot("/shots", "${i}.png", (10 + 2 * i).to_u32(), 5, 1_000_000 + i.to_i64())?
+        }
+        let shots = recent_shots("/shots")
+        assert shots.len() == 10
+        assert shots[0].path == "/shots/11.png"
+        assert shots[0].modified_ms == 1_000_011
+        assert shots[0].w == 32
+        assert shots[0].h == 5
+        assert shots[9].path == "/shots/2.png"
+        assert shots[9].modified_ms == 1_000_002
+    }
+}
+
+test "recent shots filters supported extensions case-insensitively" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/shots")?
+        write_shot("/shots", "a.png", 1, 1, 10)?
+        write_shot("/shots", "b.JPG", 2, 1, 20)?
+        write_shot("/shots", "c.jpeg", 3, 1, 30)?
+        write_shot("/shots", "d.WebP", 4, 1, 40)?
+        write_shot("/shots", "note.txt", 5, 1, 50)?
+        write_shot("/shots", "archive.png.bak", 6, 1, 60)?
+        write_shot("/shots", "plain", 7, 1, 70)?
+        std.sys.Fs.make_dir_all("/shots/folder.png")?
+        let shots = recent_shots("/shots")
+        assert shots.len() == 4
+        assert shots[0].path == "/shots/d.WebP"
+        assert shots[1].path == "/shots/c.jpeg"
+        assert shots[2].path == "/shots/b.JPG"
+        assert shots[3].path == "/shots/a.png"
+    }
+}
+
+test "recent shots skips unreadable image headers" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/shots")?
+        write_shot("/shots", "good.png", 7, 3, 10)?
+        std.sys.Fs.write("/shots/bad.png", std.bytes.of_str("not an image"))?
+        set_mtime("/shots/bad.png", 100)?
+        let truncated = image.png_encode(solid_image(9, 9, 1, 2, 3))?
+        std.sys.Fs.write("/shots/truncated.png", truncated[0..16].to_vec())?
+        set_mtime("/shots/truncated.png", 90)?
+        let shots = recent_shots("/shots")
+        assert shots.len() == 1
+        assert shots[0].path == "/shots/good.png"
+        assert shots[0].w == 7
+        assert shots[0].h == 3
+    }
+}
+
+test "recent shots handles a missing folder" {
+    provide { std.sys.MemFs } {
+        assert recent_shots("/nowhere").len() == 0
+        assert folder_stamp("/nowhere") == 0
+    }
+}
+
+test "recent shots reads jpeg and webp dimensions" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/shots")?
+        std.sys.Fs.write("/shots/photo.jpg", image.jpeg_encode(solid_image(48, 32, 10, 20, 30), 90)?)?
+        set_mtime("/shots/photo.jpg", 10)?
+        std.sys.Fs.write("/shots/pic.webp", image.webp_encode(solid_image(100, 50, 10, 20, 30))?)?
+        set_mtime("/shots/pic.webp", 20)?
+        let shots = recent_shots("/shots")
+        assert shots.len() == 2
+        assert shots[0].path == "/shots/pic.webp"
+        assert shots[0].w == 100
+        assert shots[0].h == 50
+        assert shots[1].path == "/shots/photo.jpg"
+        assert shots[1].w == 48
+        assert shots[1].h == 32
+    }
+}
+
+test "folder stamp changes with names sizes and times" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/s")?
+        let empty = folder_stamp("/s")
+        assert empty != 0
+        write_shot("/s", "a.png", 2, 2, 100)?
+        let with_one = folder_stamp("/s")
+        assert with_one != empty
+        set_mtime("/s/a.png", 200)?
+        let newer = folder_stamp("/s")
+        assert newer != with_one
+        write_shot("/s", "b.png", 2, 2, 150)?
+        let with_two = folder_stamp("/s")
+        assert with_two != newer
+        write_shot("/s", "b.png", 4, 4, 150)?
+        let resized = folder_stamp("/s")
+        assert resized != with_two
+    }
+}
+
+test "user dirs parsing expands home and rejects bad values" {
+    assert parse_user_dirs_picture("# comment\nXDG_DESKTOP_DIR=\"$$HOME/Desktop\"\nXDG_PICTURES_DIR=\"$$HOME/My Pics\"\n", "/home/adam")
+        == .Some("/home/adam/My Pics")
+    assert parse_user_dirs_picture("XDG_PICTURES_DIR=\"/abs/pics\"\n", "/home/adam")
+        == .Some("/abs/pics")
+    assert parse_user_dirs_picture("XDG_PICTURES_DIR='$$HOME/Pics'\n", "/home/adam")
+        == .Some("/home/adam/Pics")
+    assert parse_user_dirs_picture("XDG_PICTURES_DIR=\"relative/Pics\"\n", "/home/adam") == .None
+    assert parse_user_dirs_picture("XDG_DESKTOP_DIR=\"$$HOME/Desktop\"\n", "/home/adam") == .None
+    assert pictures_for(.Linux, "/home/adam", "", .None) == "/home/adam/Pictures"
+    assert pictures_for(.MacOs, "/home/adam", "", .None) == "/home/adam/Pictures"
+    assert pictures_for(.Windows, "/home/adam", "C:\\Users\\adam", .None) == "C:\\Users\\adam\\Pictures"
+    assert pictures_for(.Linux, "/home/adam", "", .Some("XDG_PICTURES_DIR=\"$$HOME/Pics\"\n")) == "/home/adam/Pics"
+}
+
+test "pictures folder follows xdg config home" {
+    // Only Linux keeps its folders in user-dirs.dirs.
+    if !(std.os.target() is .Linux) { return }
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        std.sys.Env.Test.set("HOME", "/home/adam")
+        std.sys.Env.Test.set("XDG_CONFIG_HOME", "/cfg")
+        std.sys.Fs.make_dir_all("/cfg")?
+        std.sys.Fs.write("/cfg/user-dirs.dirs", std.bytes.of_str("XDG_PICTURES_DIR=\"$$HOME/PicturesX\"\n"))?
+        assert pictures_folder() == "/home/adam/PicturesX"
+    }
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        std.sys.Env.Test.set("HOME", "/home/adam")
+        std.sys.Fs.make_dir_all("/home/adam/.config")?
+        std.sys.Fs.write("/home/adam/.config/user-dirs.dirs", std.bytes.of_str("XDG_PICTURES_DIR=\"$$HOME/DefaultPics\"\n"))?
+        assert pictures_folder() == "/home/adam/DefaultPics"
+    }
+}
+
+test "screenshot folder override converts backslashes" {
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Process.Test } {
+        std.sys.Env.Test.set("THREADER_SCREENSHOTS", "C:\\Shots\\Captures")
+        assert screenshot_folder() == "C:/Shots/Captures"
+        std.sys.Env.Test.set("THREADER_SCREENSHOTS", "")
+        std.sys.Env.Test.set("HOME", "/home/adam")
+        if std.os.target() is .Linux {
+            assert screenshot_folder() == "/home/adam/Pictures/Screenshots"
+        }
+    }
+}
+
+test "mac screenshot location expands tilde and rejects relative paths" {
+    assert mac_location("/abs/shots\n", "/Users/adam") == "/abs/shots"
+    assert mac_location("~/Pictures/Shots\n", "/Users/adam") == "/Users/adam/Pictures/Shots"
+    assert mac_location("relative/shots\n", "/Users/adam") == "/Users/adam/Desktop"
+    assert mac_location("\n", "/Users/adam") == "/Users/adam/Desktop"
+}
+
+test "clock labels and filenames format fixed timestamps" {
+    let instant = std.time.parse_rfc3339("2025-01-02T15:07:09.678Z")?
+    let ms = instant.ns / 1_000_000
+    provide { std.sys.Clock.Fixed } {
+        assert clock_label(ms) == "3:07 PM"
+        assert thread_file_name(ms) == "Thread-20250102-150709-678.png"
+        let noon = std.time.parse_rfc3339("2025-01-02T12:05:00Z")?
+        assert clock_label(noon.ns / 1_000_000) == "12:05 PM"
+        let midnight = std.time.parse_rfc3339("2025-01-02T00:07:03Z")?
+        assert clock_label(midnight.ns / 1_000_000) == "12:07 AM"
+    }
+    let dt = std.time.utc(instant)
+    assert clock_label_at(dt) == "3:07 PM"
+    assert thread_file_name_at(dt, 1_234_000_678) == "Thread-20250102-150709-678.png"
+    let early = std.time.utc(std.time.parse_rfc3339("2025-01-02T00:04:05.007Z")?)
+    assert thread_file_name_at(early, 7) == "Thread-20250102-000405-007.png"
+    assert thread_file_name_at(early, 42) == "Thread-20250102-000405-042.png"
+}
+
+test "save png creates the folder and round trips pixels" {
+    provide { std.sys.MemFs } {
+        let img = solid_image(3, 2, 12, 34, 56)
+        let path = save_png(img, "/threads", "Thread-test.png")?
+        assert path == "/threads/Thread-test.png"
+        let entries = std.sys.Fs.list("/threads")?
+        assert entries.len() == 1
+        assert entries[0].name == "Thread-test.png"
+        let bytes = std.sys.Fs.read(path)?
+        let decoded = image.decode(bytes, image.Caps.default())?
+        assert decoded.w == 3
+        assert decoded.h == 2
+        assert decoded.pixels == img.pixels
+        let replacement = solid_image(2, 4, 99, 88, 77)
+        assert save_png(replacement, "/threads", "Thread-test.png")? == path
+        assert std.sys.Fs.list("/threads")?.len() == 1
+        let reread = image.decode(std.sys.Fs.read(path)?, image.Caps.default())?
+        assert reread.w == 2
+        assert reread.h == 4
+        assert reread.pixels == replacement.pixels
+    }
+}
+
+test "save png reports io failure when folder is a file" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("/blocked", std.bytes.of_str("x"))?
+        let failed = try {
+            let _ = save_png(solid_image(1, 1, 1, 1, 1), "/blocked", "a.png")?
+            false
+        } catch {
+            SaveError.Io {} => true,
+            SaveError.Encode {} => false,
+        }
+        assert failed
+    }
+}

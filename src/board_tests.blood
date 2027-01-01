@@ -1,0 +1,452 @@
+namespace threader
+
+priv struct BoardTestApp {
+    state: State
+}
+
+priv fn board_test_faces() -> Faces {
+    Faces {
+        regular: ui.FACE_REGULAR
+        medium: ui.FACE_MEDIUM
+        semibold: ui.FACE_SEMIBOLD
+        bold: ui.FACE_BOLD
+        mono: ui.FACE_MONO
+        mono_medium: ui.FACE_MONO
+    }
+}
+
+priv fn board_test_look() -> Look needs { std.sys.Fs } {
+    Look.of(Theme.load("/missing"), true)
+}
+
+priv fn board_test_app(look: Look, rtl: bool) -> BoardTestApp {
+    BoardTestApp {
+        state: State.new(look, board_test_faces(), Catalog.load("en"), rtl, false, "/shots")
+    }
+}
+
+priv fn board_test_picture(index: u64) -> Picture {
+    let id = match ui.ExternalSlot.new((index + 1u64).to_u32()) {
+        .Some(slot) => ui.ImageId.external(slot)
+        .None => ui.ImageId.none()
+    }
+    Picture { id, w: 400u32, h: 120u32 }
+}
+
+priv fn board_test_rows(count: u64) -> Vec<Rect> {
+    let rows: Vec<Rect> = []
+    for _ in 0..count {
+        rows.push(Rect { x: 0, y: 0, w: 400, h: 120 })
+    }
+    rows
+}
+
+priv fn board_test_thread(move paths: Vec<str>) -> Thread {
+    let rows = board_test_rows(paths.len())
+    let cards: Vec<Picture> = []
+    for i in 0..paths.len() {
+        cards.push(board_test_picture(i))
+    }
+    Thread {
+        paths,
+        options: Options { crop: true, merge: true },
+        w: 400u32,
+        h: 360u32,
+        background: Rgb { r: 255, g: 255, b: 255 },
+        rows,
+        cards,
+    }
+}
+
+priv fn board_test_load(mut app: BoardTestApp, paths: Vec<str>) {
+    let shots: Vec<Shot> = []
+    for i in 0..paths.len() {
+        let path = paths[i].clone()
+        shots.push(Shot {
+            path: path.clone(),
+            modified_ms: 1_700_000_000_000 + i.to_i64() * 60_000,
+            w: 400u32,
+            h: 120u32,
+        })
+        app.state.selection.toggle(path)
+    }
+    app.state.selection.activate(.None)
+    app.state.shots = shots
+    app.state.thread = .Some(board_test_thread(paths.clone()))
+}
+
+priv fn board_test_draw(app: BoardTestApp, mut v: ui.View<Msg>) needs { std.sys.Clock } {
+    draw(app.state, mut v)
+}
+
+priv fn board_test_on(mut app: BoardTestApp, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    update(mut app.state, move msg, mut cmds)
+    cmds
+}
+
+priv fn board_test_sync(mut app: BoardTestApp, w: ui.Scene<Msg>) {
+    let key = preview_key()
+    if w.rect_of(key) is .Some(r) {
+        app.state.pane = Pane {
+            x: r.x.to_f64(),
+            y: r.y.to_f64(),
+            w: r.w.to_f64(),
+            h: r.h.to_f64(),
+            scroll: w.scroll_of(key).to_f64(),
+        }
+    }
+}
+
+priv fn board_test_step(mut w: ui.Scene<Msg>, mut app: BoardTestApp) needs { std.sys.Clock } {
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, board_test_draw)
+    board_test_sync(mut app, w)
+}
+
+priv fn board_test_open(mut app: BoardTestApp, width: f32, height: f32) -> ui.Scene<Msg> needs { std.sys.Clock } {
+    let w = ui.Scene.open<Msg>(128u64, width, height)
+    w.prefer(.Instant)
+    board_test_step(mut w, mut app)
+    w
+}
+
+priv fn board_test_rect(w: ui.Scene<Msg>, id: ui.Id) -> ui.Rect {
+    let .Some(r) = w.rect_of(id) else {
+        assert false
+        return ui.Rect.zero()
+    }
+    r
+}
+
+priv fn board_test_text(w: ui.Scene<Msg>, id: ui.Id) -> str {
+    let .Some(ix) = w.slab.shown.find(id) else { return "" }
+    let at = w.slab.v.decl.text_at[ix].to_u64()
+    let len = w.slab.v.decl.text_len[ix].to_u64()
+    let bytes = w.slab.v.decl.bytes.view_of()
+    std.text.from_utf8_slice(bytes[at..at + len]) ?? ""
+}
+
+priv fn board_test_click_at(mut w: ui.Scene<Msg>, mut app: BoardTestApp, x: f32, y: f32) needs { std.sys.Clock } {
+    w.input_with(mut app, .Down { x, y }, board_test_draw, board_test_on)
+    w.input_with(mut app, .Up { x, y }, board_test_draw, board_test_on)
+    board_test_step(mut w, mut app)
+}
+
+priv fn board_test_click(mut w: ui.Scene<Msg>, mut app: BoardTestApp, id: ui.Id) needs { std.sys.Clock } {
+    let r = board_test_rect(w, id)
+    board_test_click_at(mut w, mut app, r.x + r.w * 0.5, r.y + r.h * 0.5)
+}
+
+priv fn board_test_close(a: f64, b: f64) -> bool {
+    std.f64.abs(a - b) <= 0.0001
+}
+
+priv fn board_test_board() -> ui.Id {
+    ui.key("root").child("page").child("body").child("board")
+}
+
+priv fn board_test_sheet() -> ui.Id {
+    preview_key().child("sheet")
+}
+
+priv fn board_test_card(path: str) -> ui.Id {
+    board_test_sheet().child("at-${path}").child("card")
+}
+
+priv fn board_test_shot(path: str) -> ui.Id {
+    board_test_card(path).child("shotAt").child("shot")
+}
+
+priv fn board_test_grip(path: str) -> ui.Id {
+    board_test_card(path).child("gripAt").child("grip")
+}
+
+priv fn board_test_arrows() -> ui.Id {
+    board_test_sheet().child("arrowsAt").child("arrows")
+}
+
+priv fn board_test_paths3() -> Vec<str> {
+    ["/shots/a.png", "/shots/b.png", "/shots/c.png"]
+}
+
+test "empty board shows the hint, no cards and hides the zoom tools" {
+    provide { std.sys.MemFs } {
+        provide { std.sys.Clock.Fixed } {
+            let app = board_test_app(board_test_look(), false)
+            let w = board_test_open(mut app, 1080.0, 760.0)
+            let board = board_test_board()
+            let hint = board.child("hint")
+            assert w.slab.shown.find(hint) is .Some(_)
+            assert board_test_text(w, hint.child("title")) == "Select screenshots in reading order"
+            assert board_test_text(w, hint.child("more")) == "Click again to remove one."
+            assert w.slab.shown.find(preview_key().child("sheet").child("at-/shots/a.png")) is .None
+            assert w.slab.shown.find(board.child("zoomAt")) is .None
+            let actions = board.child("actions")
+            assert board_test_text(w, actions.child("count")) == "0 selected"
+            let .Some(clear_ix) = w.slab.shown.find(actions.child("clear")) else { assert false; return }
+            assert w.slab.v.decl.msg[clear_ix] is .None
+            let .Some(reverse_ix) = w.slab.shown.find(actions.child("reverse")) else { assert false; return }
+            assert w.slab.v.decl.msg[reverse_ix] is .None
+        }
+    }
+}
+
+priv fn board_test_card_geometry(width: f32, height: f32) needs { std.sys.Fs, std.sys.Clock } {
+    let app = board_test_app(board_test_look(), false)
+    board_test_load(mut app, board_test_paths3())
+    let w = board_test_open(mut app, width, height)
+    let pane = board_test_rect(w, preview_key())
+    let preview = app.state.preview()
+    assert preview.slots.len() == 3
+    let paths = board_test_paths3()
+    let last_bottom: f32 = 0.0
+    for i in 0..3u64 {
+        let r = board_test_rect(w, board_test_shot(paths[i]))
+        let slot = preview.slots[i]
+        assert board_test_close(r.x.to_f64(), pane.x.to_f64() + preview.stack_x)
+        assert board_test_close(r.y.to_f64(), pane.y.to_f64() + preview.stack_y + slot.y + slot.inset)
+        assert board_test_close(r.w.to_f64(), preview.paper_w)
+        assert board_test_close(r.h.to_f64(), slot.card_h)
+        assert r.y > last_bottom - 0.01 || i == 0u64
+        last_bottom = r.y + r.h
+    }
+}
+
+test "card rectangles match the preview layout at 1080x760" {
+    provide { std.sys.MemFs } {
+        provide { std.sys.Clock.Fixed } {
+            board_test_card_geometry(1080.0, 760.0)
+        }
+    }
+}
+
+test "card rectangles match the preview layout at 720x500" {
+    provide { std.sys.MemFs } {
+        provide { std.sys.Clock.Fixed } {
+            board_test_card_geometry(720.0, 500.0)
+        }
+    }
+}
+
+test "clicking a card activates it and clicking empty board clears it" {
+    provide { std.sys.MemFs } {
+        provide { std.sys.Clock.Fixed } {
+            let app = board_test_app(board_test_look(), false)
+            board_test_load(mut app, board_test_paths3())
+            let w = board_test_open(mut app, 1080.0, 760.0)
+            assert app.state.selection.active_index() is .None
+            let paths = board_test_paths3()
+            let card = board_test_rect(w, board_test_shot(paths[1]))
+            board_test_click_at(mut w, mut app, card.x + card.w * 0.5, card.y + card.h * 0.5)
+            assert app.state.selection.active_index() == .Some(1u64)
+            let board = board_test_rect(w, board_test_board())
+            board_test_click_at(mut w, mut app, board.x + 6.0, board.y + board.h - 6.0)
+            assert app.state.selection.active_index() is .None
+        }
+    }
+}
+
+test "move arrows reorder the active card and do not exist for a single card" {
+    provide { std.sys.MemFs } {
+        provide { std.sys.Clock.Fixed } {
+            let app = board_test_app(board_test_look(), false)
+            board_test_load(mut app, board_test_paths3())
+            let w = board_test_open(mut app, 1080.0, 760.0)
+            let paths = board_test_paths3()
+            let card = board_test_rect(w, board_test_shot(paths[1]))
+            board_test_click_at(mut w, mut app, card.x + card.w * 0.5, card.y + card.h * 0.5)
+            assert app.state.selection.active_index() == .Some(1u64)
+            let arrows = board_test_arrows()
+            assert w.slab.shown.find(arrows) is .Some(_)
+            board_test_click(mut w, mut app, arrows.child("up"))
+            assert app.state.selection.picked[0] == paths[1]
+            assert app.state.selection.picked[1] == paths[0]
+            assert app.state.selection.picked[2] == paths[2]
+            assert app.state.selection.active_index() == .Some(0u64)
+
+            let down = board_test_app(board_test_look(), false)
+            board_test_load(mut down, board_test_paths3())
+            let wd = board_test_open(mut down, 1080.0, 760.0)
+            let first = board_test_rect(wd, board_test_shot(paths[0]))
+            board_test_click_at(mut wd, mut down, first.x + first.w * 0.5, first.y + first.h * 0.5)
+            assert down.state.selection.active_index() == .Some(0u64)
+            board_test_click(mut wd, mut down, board_test_arrows().child("down"))
+            assert down.state.selection.picked[0] == paths[1]
+            assert down.state.selection.picked[1] == paths[0]
+            assert down.state.selection.picked[2] == paths[2]
+            assert down.state.selection.active_index() == .Some(1u64)
+
+            let one = board_test_app(board_test_look(), false)
+            board_test_load(mut one, ["/shots/a.png"])
+            let w1 = board_test_open(mut one, 1080.0, 760.0)
+            let one_card = board_test_rect(w1, board_test_shot("/shots/a.png"))
+            board_test_click_at(mut w1, mut one, one_card.x + one_card.w * 0.5, one_card.y + one_card.h * 0.5)
+            assert one.state.selection.active_index() == .Some(0u64)
+            assert w1.slab.shown.find(board_test_arrows()) is .None
+        }
+    }
+}
+
+priv fn board_test_drag(mut app: BoardTestApp, mut w: ui.Scene<Msg>, from_x: f32, from_y: f32, to_x: f32, to_y: f32) needs { std.sys.Clock } {
+    w.input_with(mut app, .Down { x: from_x, y: from_y }, board_test_draw, board_test_on)
+    w.input_with(mut app, .Move { x: to_x, y: to_y }, board_test_draw, board_test_on)
+    w.input_with(mut app, .Up { x: to_x, y: to_y }, board_test_draw, board_test_on)
+    board_test_step(mut w, mut app)
+}
+
+test "dragging a card past another reorders it after Settle" {
+    provide { std.sys.MemFs } {
+        provide { std.sys.Clock.Fixed } {
+            let app = board_test_app(board_test_look(), false)
+            board_test_load(mut app, board_test_paths3())
+            let w = board_test_open(mut app, 1080.0, 760.0)
+            let paths = board_test_paths3()
+            let grip = board_test_rect(w, board_test_grip(paths[0]))
+            let pane = board_test_rect(w, preview_key())
+            let preview = app.state.preview()
+            let past_middle = pane.y + (preview.stack_y + preview.slots[1].y + preview.slots[1].h * 0.5 + 30.0).to_f32()
+            let gx = grip.x + grip.w * 0.5
+            let gy = grip.y + grip.h * 0.5
+            board_test_drag(mut app, mut w, gx, gy, gx, past_middle)
+            assert app.state.settling
+            ui.dispatch_with(mut w, mut app, .Settle, board_test_draw, board_test_on)
+            board_test_step(mut w, mut app)
+            assert app.state.selection.picked[0] == paths[1]
+            assert app.state.selection.picked[1] == paths[0]
+            assert app.state.selection.picked[2] == paths[2]
+        }
+    }
+}
+
+test "a drag under the threshold does not reorder" {
+    provide { std.sys.MemFs } {
+        provide { std.sys.Clock.Fixed } {
+            let app = board_test_app(board_test_look(), false)
+            board_test_load(mut app, board_test_paths3())
+            let w = board_test_open(mut app, 1080.0, 760.0)
+            let paths = board_test_paths3()
+            let grip = board_test_rect(w, board_test_grip(paths[0]))
+            let gx = grip.x + grip.w * 0.5
+            let gy = grip.y + grip.h * 0.5
+            board_test_drag(mut app, mut w, gx, gy, gx + 2.0, gy + 2.0)
+            assert app.state.drag is .None
+            ui.dispatch_with(mut w, mut app, .Settle, board_test_draw, board_test_on)
+            board_test_step(mut w, mut app)
+            assert app.state.selection.picked[0] == paths[0]
+            assert app.state.selection.picked[1] == paths[1]
+            assert app.state.selection.picked[2] == paths[2]
+        }
+    }
+}
+
+test "options row toggles, clears, reverses and shows the count" {
+    provide { std.sys.MemFs } {
+        provide { std.sys.Clock.Fixed } {
+            let app = board_test_app(board_test_look(), false)
+            board_test_load(mut app, board_test_paths3())
+            let w = board_test_open(mut app, 1080.0, 760.0)
+            let board = board_test_board()
+            let actions = board.child("actions")
+            let options = board.child("options")
+            assert board_test_text(w, actions.child("count")) == "3 selected"
+            assert app.state.options.crop && app.state.options.merge
+            board_test_click(mut w, mut app, options.child("autoCrop"))
+            assert !app.state.options.crop && app.state.options.merge
+            board_test_click(mut w, mut app, board.child("options").child("merge"))
+            assert !app.state.options.crop && !app.state.options.merge
+
+            board_test_click(mut w, mut app, board.child("actions").child("reverse"))
+            let paths = board_test_paths3()
+            assert app.state.selection.picked[0] == paths[2]
+            assert app.state.selection.picked[1] == paths[1]
+            assert app.state.selection.picked[2] == paths[0]
+            board_test_click(mut w, mut app, board.child("actions").child("clear"))
+            assert app.state.selection.picked.is_empty()
+            assert app.state.selection.active_index() is .None
+            assert board_test_text(w, board_test_board().child("actions").child("count")) == "0 selected"
+        }
+    }
+}
+
+test "zoom tools raise, lower, reset and update the ratio label" {
+    provide { std.sys.MemFs } {
+        provide { std.sys.Clock.Fixed } {
+            let app = board_test_app(board_test_look(), false)
+            board_test_load(mut app, board_test_paths3())
+            let w = board_test_open(mut app, 1080.0, 760.0)
+            let zoom = board_test_board().child("zoomAt").child("zoom")
+            assert board_test_text(w, zoom.child("ratio")) == "100%"
+            board_test_click(mut w, mut app, zoom.child("zoomIn"))
+            let once = app.state.zoom
+            assert once > 0.0
+            let zoom = board_test_board().child("zoomAt").child("zoom")
+            let expected_once = std.f64.round(app.state.preview().ratio * 100.0).to_i64()
+            assert board_test_text(w, zoom.child("ratio")) == "${expected_once}%"
+            board_test_click(mut w, mut app, zoom.child("zoomIn"))
+            board_test_click(mut w, mut app, zoom.child("zoomIn"))
+            let zoom = board_test_board().child("zoomAt").child("zoom")
+            assert board_test_close(app.state.zoom, app.state.widest(app.state.pane.w))
+            let capped = app.state.zoom
+            board_test_click(mut w, mut app, zoom.child("zoomIn"))
+            assert board_test_close(app.state.zoom, capped)
+            let zoom = board_test_board().child("zoomAt").child("zoom")
+            board_test_click(mut w, mut app, zoom.child("zoomOut"))
+            assert app.state.zoom < capped
+            let expected_out = std.f64.round(app.state.preview().ratio * 100.0).to_i64()
+            let zoom = board_test_board().child("zoomAt").child("zoom")
+            assert board_test_text(w, zoom.child("ratio")) == "${expected_out}%"
+            board_test_click(mut w, mut app, zoom.child("fit"))
+            assert app.state.zoom == 0.0
+            let zoom = board_test_board().child("zoomAt").child("zoom")
+            assert board_test_text(w, zoom.child("ratio")) == "100%"
+        }
+    }
+}
+
+priv fn board_test_top_gap(mut app: BoardTestApp, width: f32, height: f32) -> f64 needs { std.sys.Clock } {
+    let w = board_test_open(mut app, width, height)
+    let board = board_test_rect(w, board_test_board())
+    let pane = board_test_rect(w, preview_key())
+    pane.y.to_f64() - board.y.to_f64()
+}
+
+test "narrow windows wrap the options row and lower the preview" {
+    provide { std.sys.MemFs } {
+        provide { std.sys.Clock.Fixed } {
+            let look = board_test_look()
+            let wide = board_test_app(look, false)
+            board_test_load(mut wide, board_test_paths3())
+            assert board_test_close(board_test_top_gap(mut wide, 1080.0, 760.0), 48.0)
+            let mid = board_test_app(look, false)
+            board_test_load(mut mid, board_test_paths3())
+            assert board_test_close(board_test_top_gap(mut mid, 900.0, 760.0), 48.0)
+            let narrow = board_test_app(look, false)
+            board_test_load(mut narrow, board_test_paths3())
+            assert board_test_close(board_test_top_gap(mut narrow, 720.0, 500.0), 84.0)
+            let edge = board_test_app(look, false)
+            board_test_load(mut edge, board_test_paths3())
+            assert board_test_close(board_test_top_gap(mut edge, 760.0, 760.0), 84.0)
+        }
+    }
+}
+
+test "right-to-left puts the sidebar right and the board left" {
+    provide { std.sys.MemFs } {
+        provide { std.sys.Clock.Fixed } {
+            let look = board_test_look()
+            let ltr = board_test_app(look, false)
+            let wl = board_test_open(mut ltr, 1080.0, 760.0)
+            let sidebar_l = board_test_rect(wl, ui.key("root").child("page").child("body").child("sidebar"))
+            let board_l = board_test_rect(wl, board_test_board())
+            assert sidebar_l.x == 0.0
+            assert board_l.x == 200.0
+            let rtl = board_test_app(look, true)
+            let wr = board_test_open(mut rtl, 1080.0, 760.0)
+            let sidebar_r = board_test_rect(wr, ui.key("root").child("page").child("body").child("sidebar"))
+            let board_r = board_test_rect(wr, board_test_board())
+            assert sidebar_r.x > board_r.x
+            assert board_r.x == 0.0
+            assert board_test_close((sidebar_r.x + sidebar_r.w).to_f64(), 1080.0)
+        }
+    }
+}

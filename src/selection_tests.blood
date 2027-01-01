@@ -1,0 +1,91 @@
+namespace threader
+
+priv fn picked(paths: [str]) -> Selection {
+    let s = Selection.new()
+    for path in paths { s.toggle(path) }
+    s
+}
+
+test "picking appends in reading order and outlines the newest" {
+    let s = picked(["a", "b", "c"])
+    assert s.picked == ["a", "b", "c"]
+    assert s.active_index() == .Some(2)
+}
+
+test "picking again removes and moves the outline to the last card" {
+    let s = picked(["a", "b", "c"])
+    s.toggle("c")
+    assert s.picked == ["a", "b"]
+    assert s.active_index() == .Some(1)
+    s.toggle("a")
+    assert s.picked == ["b"]
+    assert s.active_index() == .Some(0)
+}
+
+test "removing another card keeps the outline where it was" {
+    let s = picked(["a", "b", "c"])
+    s.activate(.Some(1))
+    s.toggle("a")
+    assert s.picked == ["b", "c"]
+    assert s.active == .Some("b")
+}
+
+test "moving a card outlines it and follows it through undo and redo" {
+    let s = picked(["a", "b"])
+    s.move_by(0, 1)
+    assert s.picked == ["b", "a"]
+    assert s.active_index() == .Some(1)
+    s.undo()
+    assert s.picked == ["a", "b"]
+    assert s.active_index() == .Some(0)
+    s.redo()
+    assert s.picked == ["b", "a"]
+    assert s.active_index() == .Some(1)
+}
+
+test "a move past either end changes nothing" {
+    let s = picked(["a", "b"])
+    let before = s.clone()
+    s.move_by(0, -1)
+    s.move_by(1, 1)
+    s.move_by(2, -1)
+    assert s == before
+}
+
+test "undo and redo walk the history and a new change drops the future" {
+    let s = picked(["a"])
+    assert !s.can_redo()
+    s.undo()
+    assert s.picked.is_empty()
+    assert s.active == .None
+    assert s.can_redo()
+    s.redo()
+    assert s.picked == ["a"]
+    assert s.active_index() == .Some(0)
+    s.undo()
+    s.toggle("b")
+    assert !s.can_redo()
+    assert s.picked == ["b"]
+    s.undo()
+    s.undo()
+    assert !s.can_undo()
+}
+
+test "a cleared outline stays cleared until the selection changes" {
+    let s = picked(["a", "b"])
+    s.activate(.None)
+    assert s.active_index() == .None
+    s.reverse()
+    assert s.picked == ["b", "a"]
+    assert s.active_index() == .Some(1)
+}
+
+test "clear empties the thread and can be undone" {
+    let s = picked(["a", "b"])
+    s.clear()
+    assert s.picked.is_empty()
+    assert s.active == .None
+    s.undo()
+    assert s.picked == ["a", "b"]
+    assert s.active_index() == .Some(1)
+}

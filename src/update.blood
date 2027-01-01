@@ -1,0 +1,370 @@
+namespace threader
+
+const UPDATE_NOTICE_MS: i64 = 4000
+const UPDATE_SETTLE_MS: i64 = 155
+
+/// Applies one message. Slow work leaves through `s.outbox` and images to show
+/// through `s.uploads`; the engine drains both after every message.
+pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
+    match msg {
+        .Toggle { index } => {
+            let .Some(path) = update_shot_path(s, index) else { return }
+            s.selection.toggle(path)
+            update_selected(mut s)
+        }
+        .Activate { index } => s.selection.activate(index),
+        .Move { index, delta } => {
+            let target = index.to_i64() + delta
+            let count = s.selection.picked.len()
+            if delta == 0 || index >= count || target < 0 || target.to_u64() >= count { return }
+            s.selection.move_by(index, delta)
+            update_selected(mut s)
+        }
+        .Clear => {
+            if s.selection.picked.is_empty() { return }
+            s.selection.clear()
+            update_selected(mut s)
+        }
+        .Reverse => {
+            if s.selection.picked.len() < 2 { return }
+            s.selection.reverse()
+            update_selected(mut s)
+        }
+        .Undo => {
+            if !s.selection.can_undo() { return }
+            s.selection.undo()
+            update_selected(mut s)
+        }
+        .Redo => {
+            if !s.selection.can_redo() { return }
+            s.selection.redo()
+            update_selected(mut s)
+        }
+        .FlipCrop => {
+            s.options = Options { crop: !s.options.crop, merge: s.options.merge }
+            update_arrange(mut s)
+        }
+        .FlipMerge => {
+            s.options = Options { crop: s.options.crop, merge: !s.options.merge }
+            update_arrange(mut s)
+        }
+        .Copy => {
+            if !update_can_output(s) { return }
+            s.outbox.push(.Copy { index: s.selection.active_index(), accent: s.look.accent })
+        }
+        .Save => {
+            if !update_can_output(s) { return }
+            s.saving = true
+            s.outbox.push(.Save { index: s.selection.active_index(), accent: s.look.accent })
+        }
+        .Zoom { factor } => update_zoom(mut s, factor),
+        .Help => s.help = !s.help,
+        .CloseHelp => s.help = false,
+        .Escape => {
+            if s.help {
+                s.help = false
+                return
+            }
+            if s.press.is_none() { return }
+            s.press = .None
+            update_reset_drag(mut s)
+        }
+        .Quit => cmds.quit(),
+        .Inspect { path } => {
+            update_end_inspect(mut s)
+            s.outbox.push(.Inspect { path: path.clone() })
+            s.inspecting = .Some(path)
+        }
+        .InspectEnd => update_end_inspect(mut s),
+        .Press { index, x, y } => {
+            if s.busy() || update_gliding(s) { return }
+            s.selection.activate(.Some(index))
+            s.press = .Some(Press { index, x, y, scroll: s.pane.scroll })
+        }
+        .Drag { x, y } => update_drag(mut s, x, y),
+        .Release => {
+            s.press = .None
+            let .Some(drag) = s.drag else { return }
+            if drag.settling { return }
+            drag.settling = true
+            s.drag = .Some(drag)
+            s.settling = true
+            cmds.after(std.time.millis(UPDATE_SETTLE_MS), .Settle)
+        }
+        .DragCancel => {
+            s.press = .None
+            if !update_gliding(s) { update_reset_drag(mut s) }
+        }
+        .Settle => update_settle(mut s),
+        .DragTick => update_drag_tick(mut s),
+        .NoticeDue { seq } => {
+            if seq == s.notice_seq { s.notice = "" }
+        }
+        .Shots { shots } => update_shots(mut s, move shots),
+        .Looked { look } => s.look = look,
+        .Spoke { words, rtl } => {
+            s.words = words
+            s.rtl = rtl
+        }
+        .Reply { reply } => update_reply(mut s, move reply, mut cmds),
+        .Copied { ok } => {
+            if ok { update_notice(mut s, mut cmds, s.words.tr("Image copied")) }
+        }
+        .Refresh | .Poll | .Watch => {}
+    }
+}
+
+/// Files a texture the engine has just uploaded. One that nothing wants any
+/// more goes straight to the trash.
+pub fn State.uploaded(mut s: State, move target: Target, picture: Picture) {
+    match target {
+        .Thumb { path } => {
+            if !s.scanned.contains(path) {
+                s.trash.push(picture.id)
+                return
+            }
+            if s.thumbs.remove(path) is .Some(old) { s.trash.push(old.id) }
+            s.thumbs.insert(path, picture)
+        }
+        .Inspect { path } => {
+            if !(s.inspecting is .Some(wanted) && wanted == path) {
+                s.trash.push(picture.id)
+                return
+            }
+            if s.inspected is .Some(old) { s.trash.push(old.id) }
+            s.inspected = .Some(picture)
+        }
+        .Card { index } => {
+            let .Some(incoming) = std.mem.take(mut s.incoming) else {
+                s.trash.push(picture.id)
+                return
+            }
+            if index != incoming.cards.len() {
+                s.trash.push(picture.id)
+                s.incoming = .Some(incoming)
+                return
+            }
+            incoming.cards.push(picture)
+            if incoming.cards.len() < incoming.rows.len() {
+                s.incoming = .Some(incoming)
+                return
+            }
+            update_show(mut s, .Some(incoming))
+        }
+    }
+}
+
+priv fn update_shot_path(s: State, index: u64) -> Option<str> {
+    let shot = s.shots.get_view(index)?
+    .Some(shot.path.clone())
+}
+
+/// The released cards are still gliding into place.
+priv fn update_gliding(s: State) -> bool {
+    if s.drag is .Some(drag) { drag.settling } else { false }
+}
+
+priv fn update_can_output(s: State) -> bool {
+    s.thread.is_some() && !s.busy() && !s.reordering()
+}
+
+priv fn update_reset_drag(mut s: State) {
+    s.drag = .None
+    s.settling = false
+}
+
+/// The selection changed: a glide in progress is dropped, then the thread is redone.
+priv fn update_selected(mut s: State) {
+    if s.settling { update_reset_drag(mut s) }
+    update_arrange(mut s)
+}
+
+/// Asks for a thread of the current selection. While one is being made the
+/// request waits: its reply notices the selection moved on and asks again,
+/// so rapid clicks cost one more render, not one each.
+priv fn update_arrange(mut s: State) {
+    if s.rendering { return }
+    if s.selection.picked.is_empty() {
+        update_show(mut s, .None)
+        return
+    }
+    s.rendering = true
+    s.outbox.push(.Compose { paths: s.selection.picked.clone(), options: s.options })
+}
+
+/// Puts `next` on show, or nothing, and retires what was there.
+priv fn update_show(mut s: State, move next: Option<Thread>) {
+    update_drop_incoming(mut s)
+    if s.thread is .Some(old) {
+        for card in old.cards { s.trash.push(card.id) }
+    }
+    s.thread = next
+    update_reset_drag(mut s)
+}
+
+priv fn update_drop_incoming(mut s: State) {
+    if std.mem.take(mut s.incoming) is .Some(stale) {
+        for card in stale.cards { s.trash.push(card.id) }
+    }
+    let kept: Vec<Upload> = []
+    for upload in move std.mem.take(mut s.uploads) {
+        if upload.target is .Card { .. } { continue }
+        kept.push(move upload)
+    }
+    s.uploads = kept
+}
+
+priv fn update_end_inspect(mut s: State) {
+    s.inspecting = .None
+    if std.mem.take(mut s.inspected) is .Some(old) { s.trash.push(old.id) }
+}
+
+priv fn update_notice(mut s: State, mut cmds: ui.Cmds<Msg>, move text: str) {
+    s.notice = text
+    s.notice_seq += 1
+    cmds.after(std.time.millis(UPDATE_NOTICE_MS), .NoticeDue { seq: s.notice_seq })
+}
+
+priv fn update_zoom(mut s: State, factor: f64) {
+    if s.thread.is_none() { return }
+    let before = s.preview()
+    let center = if before.content_h > 0.0 { (s.pane.scroll + s.pane.h / 2.0) / before.content_h } else { 0.0 }
+    s.zoom = if factor > 0.0 { std.f64.min(zoomed(before.ratio, factor), s.widest(s.pane.w)) } else { 0.0 }
+    let after = s.preview()
+    let most = std.f64.max(0.0, after.content_h - s.pane.h)
+    update_scroll(mut s, std.f64.clamp(center * after.content_h - s.pane.h / 2.0, 0.0, most))
+}
+
+priv fn update_scroll(mut s: State, y: f64) {
+    s.scroll_to = .Some(y)
+    s.pane.scroll = y
+}
+
+priv fn update_drag(mut s: State, x: f64, y: f64) {
+    let .Some(press) = s.press else { return }
+    let preview = s.preview()
+    if preview.slots.len() < 2 || press.index >= preview.slots.len() { return }
+    let drag = match s.drag {
+        .Some(drag) => drag
+        .None => {
+            if !far_enough(press.x, press.y, x, y) { return }
+            Drag {
+                grabbed: press.index,
+                destination: press.index,
+                origin_x: press.x,
+                origin_y: press.y,
+                pointer_x: x,
+                pointer_y: y,
+                scroll_start: press.scroll,
+                settling: false,
+            }
+        }
+    }
+    if drag.settling { return }
+    drag.pointer_x = x
+    drag.pointer_y = y
+    drag.destination = preview.track(drag, s.pane.scroll)
+    s.drag = .Some(drag)
+}
+
+/// The glide is over: the dropped card takes its new place in the selection.
+/// The drag stays until the new thread arrives, so the cards do not jump back.
+priv fn update_settle(mut s: State) {
+    if !s.settling { return }
+    s.settling = false
+    let .Some(drag) = s.drag else { return }
+    let in_step = if s.thread is .Some(thread) { thread.paths == s.selection.picked } else { false }
+    if drag.grabbed == drag.destination || !in_step {
+        update_reset_drag(mut s)
+        return
+    }
+    s.selection.move_by(drag.grabbed, drag.destination.to_i64() - drag.grabbed.to_i64())
+    update_arrange(mut s)
+}
+
+priv fn update_drag_tick(mut s: State) {
+    let .Some(drag) = s.drag else { return }
+    if drag.settling { return }
+    let speed = autoscroll(drag.pointer_y, s.pane.h)
+    if speed == 0.0 { return }
+    let preview = s.preview()
+    let most = std.f64.max(0.0, preview.content_h - s.pane.h)
+    update_scroll(mut s, std.f64.clamp(s.pane.scroll + speed, 0.0, most))
+    drag.destination = preview.track(drag, s.pane.scroll)
+    s.drag = .Some(drag)
+}
+
+priv fn update_shots(mut s: State, move shots: Vec<Shot>) {
+    let gone: Vec<str> = []
+    for old in s.shots {
+        if !shots.any({ shot => shot.path == old.path }) { gone.push(old.path.clone()) }
+    }
+    for path in gone {
+        let _ = s.lines.remove(path)
+        let _ = s.scanned.remove(path)
+        if s.thumbs.remove(path) is .Some(thumb) { s.trash.push(thumb.id) }
+    }
+    for shot in shots {
+        if s.scanned.lookup(shot.path) is .Some(at) && at == shot.modified_ms { continue }
+        s.scanned.insert(shot.path.clone(), shot.modified_ms)
+        s.outbox.push(.Scan { path: shot.path.clone() })
+    }
+    s.shots = shots
+}
+
+priv fn update_reply(mut s: State, move reply: Reply, mut cmds: ui.Cmds<Msg>) {
+    match reply {
+        .Scanned { path, lines, thumb } => {
+            if !s.scanned.contains(path) { return }
+            if thumb is .Some(image) { s.uploads.push(Upload { target: .Thumb { path: path.clone() }, image }) }
+            s.lines.insert(path, lines)
+        }
+        .Inspected { path, picture } => {
+            let .Some(image) = picture else { return }
+            if s.inspecting is .Some(wanted) && wanted == path {
+                s.uploads.push(Upload { target: .Inspect { path }, image })
+            }
+        }
+        .Composed { paths, options, composed, error } => {
+            s.rendering = false
+            if paths != s.selection.picked || options != s.options {
+                update_arrange(mut s)
+                return
+            }
+            let .Some(made) = composed else {
+                update_show(mut s, .None)
+                if error is .Some(problem) { update_notice(mut s, mut cmds, update_problem(s, problem)) }
+                return
+            }
+            update_drop_incoming(mut s)
+            s.incoming = .Some(Thread {
+                paths,
+                options,
+                w: made.w,
+                h: made.h,
+                background: made.background,
+                rows: made.rows,
+                cards: [],
+            })
+            let index = 0u64
+            for image in move made.cards {
+                s.uploads.push(Upload { target: .Card { index }, image })
+                index += 1
+            }
+        }
+        .Saved { path, ok } => {
+            s.saving = false
+            let text = if ok { s.words.tr_arg("Saved %1", path) } else { s.words.tr_arg("Could not save %1", path) }
+            update_notice(mut s, mut cmds, move text)
+        }
+        // The engine turns the PNG into a clipboard write and a `Copied` message.
+        .Encoded { .. } => {}
+    }
+}
+
+priv fn update_problem(s: State, problem: ComposeError) -> str {
+    match problem {
+        .TooLarge => s.words.tr("Select fewer or smaller screenshots."),
+        .Unreadable { name } => s.words.tr_arg("Cannot read %1", name),
+    }
+}

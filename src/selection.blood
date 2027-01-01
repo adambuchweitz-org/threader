@@ -1,0 +1,102 @@
+namespace threader
+
+/// The screenshots picked for the thread, in reading order, with undo history.
+/// `active` is the path of the card carrying the accent outline; tracking it by
+/// path keeps the outline on the same card through reorders, undo and redo.
+@derive(Eq)
+pub struct Selection {
+    pub picked: Vec<str>
+    pub active: Option<str>
+    priv history: Vec<Vec<str>>
+    priv future: Vec<Vec<str>>
+}
+
+pub fn Selection.new() -> Selection {
+    Selection { picked: [], active: .None, history: [], future: [] }
+}
+
+pub fn Selection.position(s: Selection, path: str) -> Option<u64> {
+    s.picked.find_index { p => p == path }
+}
+
+pub fn Selection.active_index(s: Selection) -> Option<u64> {
+    if s.active is .Some(path) { s.position(path) } else { .None }
+}
+
+pub fn Selection.can_undo(s: Selection) -> bool {
+    !s.history.is_empty()
+}
+
+pub fn Selection.can_redo(s: Selection) -> bool {
+    !s.future.is_empty()
+}
+
+/// Outlines card `index`, or none. A cleared outline stays cleared until the
+/// selection next changes, so the export can leave every card plain.
+pub fn Selection.activate(mut s: Selection, index: Option<u64>) {
+    s.active = match index {
+        .Some(i) => s.picked.get_cloned(i)
+        .None => .None
+    }
+}
+
+/// Adds the screenshot at the end, or removes it when already picked.
+pub fn Selection.toggle(mut s: Selection, path: str) {
+    let next = s.picked.clone()
+    match s.position(path) {
+        .Some(i) => { let _ = next.try_remove(i) }
+        .None => {
+            s.active = .Some(path.clone())
+            next.push(path.clone())
+        }
+    }
+    change(mut s, move next)
+}
+
+/// Moves card `index` by `delta` places and outlines it.
+pub fn Selection.move_by(mut s: Selection, index: u64, delta: i64) {
+    let target = index.to_i64() + delta
+    if index >= s.picked.len() || target < 0 || target.to_u64() >= s.picked.len() { return }
+    s.activate(.Some(index))
+    let next = s.picked.clone()
+    let .Some(card) = next.try_remove(index) else { return }
+    next.insert(target.to_u64(), move card) ?? ()
+    change(mut s, move next)
+}
+
+pub fn Selection.clear(mut s: Selection) {
+    change(mut s, [])
+}
+
+pub fn Selection.reverse(mut s: Selection) {
+    let next = s.picked.clone()
+    next.reverse()
+    change(mut s, move next)
+}
+
+pub fn Selection.undo(mut s: Selection) {
+    let .Some(previous) = s.history.try_pop() else { return }
+    let current = std.mem.replace(mut s.picked, move previous)
+    s.future.push(move current)
+    settle(mut s)
+}
+
+pub fn Selection.redo(mut s: Selection) {
+    let .Some(next) = s.future.try_pop() else { return }
+    let current = std.mem.replace(mut s.picked, move next)
+    s.history.push(move current)
+    settle(mut s)
+}
+
+priv fn change(mut s: Selection, move next: Vec<str>) {
+    let previous = std.mem.replace(mut s.picked, move next)
+    s.history.push(move previous)
+    s.future.clear()
+    settle(mut s)
+}
+
+/// A selection that lost its outlined card outlines the last one instead.
+priv fn settle(mut s: Selection) {
+    if s.active_index() is .Some(_) { return }
+    s.active = if s.picked.is_empty() { .None } else { s.picked.get_cloned(s.picked.len() - 1) }
+}

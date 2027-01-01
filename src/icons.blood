@@ -1,0 +1,327 @@
+namespace threader
+
+/// Lucide SVG sources, one per icon, copied verbatim from src/icons/.
+const icons_ArrowDown_svg: str = r#"<!-- @license lucide-static v1.91.0 - ISC -->
+<svg
+  class="lucide lucide-arrow-down"
+  xmlns="http://www.w3.org/2000/svg"
+  width="24"
+  height="24"
+  viewBox="0 0 24 24"
+  fill="none"
+  stroke="currentColor"
+  stroke-width="2"
+  stroke-linecap="round"
+  stroke-linejoin="round"
+>
+  <path d="M12 5v14" />
+  <path d="m19 12-7 7-7-7" />
+</svg>
+"#
+
+const icons_ArrowDownUp_svg: str = r#"<!-- @license lucide-static v1.91.0 - ISC -->
+<svg
+  class="lucide lucide-arrow-down-up"
+  xmlns="http://www.w3.org/2000/svg"
+  width="24"
+  height="24"
+  viewBox="0 0 24 24"
+  fill="none"
+  stroke="currentColor"
+  stroke-width="2"
+  stroke-linecap="round"
+  stroke-linejoin="round"
+>
+  <path d="m3 16 4 4 4-4" />
+  <path d="M7 20V4" />
+  <path d="m21 8-4-4-4 4" />
+  <path d="M17 4v16" />
+</svg>
+"#
+
+const icons_ArrowUp_svg: str = r#"<!-- @license lucide-static v1.91.0 - ISC -->
+<svg
+  class="lucide lucide-arrow-up"
+  xmlns="http://www.w3.org/2000/svg"
+  width="24"
+  height="24"
+  viewBox="0 0 24 24"
+  fill="none"
+  stroke="currentColor"
+  stroke-width="2"
+  stroke-linecap="round"
+  stroke-linejoin="round"
+>
+  <path d="m5 12 7-7 7 7" />
+  <path d="M12 19V5" />
+</svg>
+"#
+
+const icons_Copy_svg: str = r#"<!-- @license lucide-static v1.91.0 - ISC -->
+<svg
+  class="lucide lucide-copy"
+  xmlns="http://www.w3.org/2000/svg"
+  width="24"
+  height="24"
+  viewBox="0 0 24 24"
+  fill="none"
+  stroke="currentColor"
+  stroke-width="2"
+  stroke-linecap="round"
+  stroke-linejoin="round"
+>
+  <rect width="14" height="14" x="8" y="8" rx="2" ry="2" />
+  <path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2" />
+</svg>
+"#
+
+const icons_Download_svg: str = r#"<!-- @license lucide-static v1.91.0 - ISC -->
+<svg
+  class="lucide lucide-download"
+  xmlns="http://www.w3.org/2000/svg"
+  width="24"
+  height="24"
+  viewBox="0 0 24 24"
+  fill="none"
+  stroke="currentColor"
+  stroke-width="2"
+  stroke-linecap="round"
+  stroke-linejoin="round"
+>
+  <path d="M12 15V3" />
+  <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
+  <path d="m7 10 5 5 5-5" />
+</svg>
+"#
+
+const icons_GripVertical_svg: str = r#"<!-- @license lucide-static v1.91.0 - ISC -->
+<svg
+  class="lucide lucide-grip-vertical"
+  xmlns="http://www.w3.org/2000/svg"
+  width="24"
+  height="24"
+  viewBox="0 0 24 24"
+  fill="none"
+  stroke="currentColor"
+  stroke-width="2"
+  stroke-linecap="round"
+  stroke-linejoin="round"
+>
+  <circle cx="9" cy="12" r="1" />
+  <circle cx="9" cy="5" r="1" />
+  <circle cx="9" cy="19" r="1" />
+  <circle cx="15" cy="12" r="1" />
+  <circle cx="15" cy="5" r="1" />
+  <circle cx="15" cy="19" r="1" />
+</svg>
+"#
+
+const icons_Keyboard_svg: str = r#"<!-- @license lucide-static v1.91.0 - ISC -->
+<svg
+  class="lucide lucide-keyboard"
+  xmlns="http://www.w3.org/2000/svg"
+  width="24"
+  height="24"
+  viewBox="0 0 24 24"
+  fill="none"
+  stroke="currentColor"
+  stroke-width="2"
+  stroke-linecap="round"
+  stroke-linejoin="round"
+>
+  <path d="M10 8h.01" />
+  <path d="M12 12h.01" />
+  <path d="M14 8h.01" />
+  <path d="M16 12h.01" />
+  <path d="M18 8h.01" />
+  <path d="M6 8h.01" />
+  <path d="M7 16h10" />
+  <path d="M8 12h.01" />
+  <rect width="20" height="16" x="2" y="4" rx="2" />
+</svg>
+"#
+
+const icons_Minus_svg: str = r#"<!-- @license lucide-static v1.91.0 - ISC -->
+<svg
+  class="lucide lucide-minus"
+  xmlns="http://www.w3.org/2000/svg"
+  width="24"
+  height="24"
+  viewBox="0 0 24 24"
+  fill="none"
+  stroke="currentColor"
+  stroke-width="2"
+  stroke-linecap="round"
+  stroke-linejoin="round"
+>
+  <path d="M5 12h14" />
+</svg>
+"#
+
+const icons_Plus_svg: str = r#"<!-- @license lucide-static v1.91.0 - ISC -->
+<svg
+  class="lucide lucide-plus"
+  xmlns="http://www.w3.org/2000/svg"
+  width="24"
+  height="24"
+  viewBox="0 0 24 24"
+  fill="none"
+  stroke="currentColor"
+  stroke-width="2"
+  stroke-linecap="round"
+  stroke-linejoin="round"
+>
+  <path d="M5 12h14" />
+  <path d="M12 5v14" />
+</svg>
+"#
+
+const icons_Redo_svg: str = r#"<!-- @license lucide-static v1.91.0 - ISC -->
+<svg
+  class="lucide lucide-redo-2"
+  xmlns="http://www.w3.org/2000/svg"
+  width="24"
+  height="24"
+  viewBox="0 0 24 24"
+  fill="none"
+  stroke="currentColor"
+  stroke-width="2"
+  stroke-linecap="round"
+  stroke-linejoin="round"
+>
+  <path d="m15 14 5-5-5-5" />
+  <path d="M20 9H9.5A5.5 5.5 0 0 0 4 14.5 5.5 5.5 0 0 0 9.5 20H13" />
+</svg>
+"#
+
+const icons_Refresh_svg: str = r#"<!-- @license lucide-static v1.91.0 - ISC -->
+<svg
+  class="lucide lucide-refresh-cw"
+  xmlns="http://www.w3.org/2000/svg"
+  width="24"
+  height="24"
+  viewBox="0 0 24 24"
+  fill="none"
+  stroke="currentColor"
+  stroke-width="2"
+  stroke-linecap="round"
+  stroke-linejoin="round"
+>
+  <path d="M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8" />
+  <path d="M21 3v5h-5" />
+  <path d="M21 12a9 9 0 0 1-9 9 9.75 9.75 0 0 1-6.74-2.74L3 16" />
+  <path d="M8 16H3v5" />
+</svg>
+"#
+
+const icons_Scan_svg: str = r#"<!-- @license lucide-static v1.91.0 - ISC -->
+<svg
+  class="lucide lucide-scan"
+  xmlns="http://www.w3.org/2000/svg"
+  width="24"
+  height="24"
+  viewBox="0 0 24 24"
+  fill="none"
+  stroke="currentColor"
+  stroke-width="2"
+  stroke-linecap="round"
+  stroke-linejoin="round"
+>
+  <path d="M3 7V5a2 2 0 0 1 2-2h2" />
+  <path d="M17 3h2a2 2 0 0 1 2 2v2" />
+  <path d="M21 17v2a2 2 0 0 1-2 2h-2" />
+  <path d="M7 21H5a2 2 0 0 1-2-2v-2" />
+</svg>
+"#
+
+const icons_Undo_svg: str = r#"<!-- @license lucide-static v1.91.0 - ISC -->
+<svg
+  class="lucide lucide-undo-2"
+  xmlns="http://www.w3.org/2000/svg"
+  width="24"
+  height="24"
+  viewBox="0 0 24 24"
+  fill="none"
+  stroke="currentColor"
+  stroke-width="2"
+  stroke-linecap="round"
+  stroke-linejoin="round"
+>
+  <path d="M9 14 4 9l5-5" />
+  <path d="M4 9h10.5a5.5 5.5 0 0 1 5.5 5.5 5.5 5.5 0 0 1-5.5 5.5H11" />
+</svg>
+"#
+
+/// Every icon, in declaration order.
+pub fn Icon.all() -> Vec<Icon> {
+    [
+        .ArrowDown,
+        .ArrowDownUp,
+        .ArrowUp,
+        .Copy,
+        .Download,
+        .GripVertical,
+        .Keyboard,
+        .Minus,
+        .Plus,
+        .Redo,
+        .Refresh,
+        .Scan,
+        .Undo,
+    ]
+}
+
+/// The icon's Lucide SVG source.
+pub fn Icon.svg(icon: Icon) -> str {
+    match icon {
+        .ArrowDown => icons_ArrowDown_svg,
+        .ArrowDownUp => icons_ArrowDownUp_svg,
+        .ArrowUp => icons_ArrowUp_svg,
+        .Copy => icons_Copy_svg,
+        .Download => icons_Download_svg,
+        .GripVertical => icons_GripVertical_svg,
+        .Keyboard => icons_Keyboard_svg,
+        .Minus => icons_Minus_svg,
+        .Plus => icons_Plus_svg,
+        .Redo => icons_Redo_svg,
+        .Refresh => icons_Refresh_svg,
+        .Scan => icons_Scan_svg,
+        .Undo => icons_Undo_svg,
+    }
+}
+
+priv fn icons_hex(tint: Rgb) -> str {
+    let digits = "0123456789abcdef"
+    let out = "#"
+    let channels = [tint.r, tint.g, tint.b]
+    for channel in channels {
+        let hi: u64 = (channel >> 4).to_u64()
+        let lo: u64 = (channel & 15).to_u64()
+        out.push(digits[hi..hi + 1])
+        out.push(digits[lo..lo + 1])
+    }
+    out
+}
+
+priv fn icons_tinted_svg(icon: Icon, tint: Rgb) -> str {
+    Icon.svg(icon).replace("currentColor", icons_hex(tint))
+}
+
+priv fn icons_render(source: [u8], px: u32) -> Option<image.Image> {
+    if px == 0 { return .None }
+    let size = px.to_u64()
+    let surface = svg.render(source, size, size) catch {
+        svg.Error.CanvasTooLarge { .. } | svg.Error.InvalidDimension | svg.Error.LimitExceeded => return .None
+    }
+    .Some(image.Image { w: px, h: px, pixels: move surface.pixels })
+}
+
+/// The icon drawn in `tint` on a transparent `px` by `px` square. `.None` if it cannot render.
+pub fn Icon.pixels(icon: Icon, tint: Rgb, px: u32) -> Option<image.Image> {
+    icons_render(icons_tinted_svg(icon, tint), px)
+}
+
+/// An SVG document (the app logo) drawn into a transparent `px` by `px` square.
+pub fn logo_pixels(svg_source: [u8], px: u32) -> Option<image.Image> {
+    icons_render(svg_source, px)
+}

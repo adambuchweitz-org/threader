@@ -1,0 +1,236 @@
+namespace threader
+
+/// Every color in a colors.toml and whether the theme is light. Empty `colors`
+/// when the file is missing or unreadable.
+@derive(Eq)
+pub struct Palette {
+    pub colors: Map<str, Rgb>
+    pub light: bool
+}
+
+priv enum ParsedValue {
+    Color(Rgb)
+    Mode(str)
+}
+
+priv fn is_space(c: u8) -> bool {
+    c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == 11 || c == 12
+}
+
+priv fn is_key_char(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_'
+}
+
+priv fn skip_space(s: str, at: u64) -> u64 {
+    let i = at
+    while i < s.len() && is_space(s.byte(i)) { i += 1 }
+    i
+}
+
+priv fn matches_at(s: str, at: u64, word: str) -> bool {
+    if at + word.len() > s.len() { return false }
+    let i = 0
+    while i < word.len() {
+        if s.byte(at + i) != word.byte(i) { return false }
+        i += 1
+    }
+    true
+}
+
+/// One colors.toml line: `key = value`, bare or quoted, with an optional
+/// trailing `#` comment.
+priv fn parse_line(raw: str) -> Option<(str, ParsedValue)> {
+    let s = raw.trim()
+    let n = s.len()
+    let key_start = skip_space(s, 0)
+    let pos = key_start
+    while pos < n && is_key_char(s.byte(pos)) { pos += 1 }
+    if pos == key_start { return .None }
+    let key_end = pos
+    let eq = skip_space(s, pos)
+    if eq >= n || s.byte(eq) != '=' { return .None }
+    let value_start = skip_space(s, eq + 1)
+    let quote: Option<u8> = if value_start < n && (s.byte(value_start) == '"' || s.byte(value_start) == '\'') {
+        .Some(s.byte(value_start))
+    } else {
+        .None
+    }
+    let v = if quote is .Some(_) { value_start + 1 } else { value_start }
+    if v >= n { return .None }
+    let is_color = s.byte(v) == '#'
+    let mode: str = if is_color {
+        ""
+    } else if matches_at(s, v, "light") {
+        "light"
+    } else if matches_at(s, v, "dark") {
+        "dark"
+    } else {
+        return .None
+    }
+    let value_end = if is_color { v + 7 } else { v + mode.len() }
+    if is_color && value_end > n { return .None }
+    let rgb: Option<Rgb> = if is_color {
+        let raw_hex: str = s[v..value_end]
+        let .Some(color) = Rgb.from_hex(raw_hex) else { return .None }
+        .Some(color)
+    } else {
+        .None
+    }
+    let after = if quote is .Some(q) {
+        if value_end >= n || s.byte(value_end) != q { return .None }
+        value_end + 1
+    } else {
+        value_end
+    }
+    let rest = skip_space(s, after)
+    if rest < n && s.byte(rest) != '#' { return .None }
+    let key: str = s[key_start..key_end].clone()
+    let value = if rgb is .Some(color) { ParsedValue.Color(color) } else { ParsedValue.Mode(mode) }
+    .Some((key, value))
+}
+
+priv fn path_exists(path: str) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false }
+}
+
+priv fn light_mode_beside(path: str) -> bool needs { std.sys.Fs } {
+    let dir = std.path.parent(path) catch { std.NotFound {} => "." }
+    path_exists(std.path.join(dir, "light.mode"))
+}
+
+priv fn apply_alias(mut colors: Map<str, Rgb>, primary: str, names: [str]) {
+    if colors.contains(primary) { return }
+    for name in names {
+        if colors.lookup(name) is .Some(rgb) {
+            colors.insert(primary.clone(), rgb)
+            return
+        }
+    }
+}
+
+/// Older and hand-made themes name some colors differently. Tried in the same
+/// order as Omarchy's full resolver.
+priv fn resolve_aliases(mut colors: Map<str, Rgb>) {
+    apply_alias(mut colors, "background", ["bg", "color0"])
+    apply_alias(mut colors, "foreground", ["fg", "color7"])
+    apply_alias(mut colors, "red", ["color1"])
+    apply_alias(mut colors, "green", ["color2"])
+    apply_alias(mut colors, "yellow", ["color3"])
+    apply_alias(mut colors, "blue", ["color4"])
+    apply_alias(mut colors, "magenta", ["color5", "purple"])
+    apply_alias(mut colors, "cyan", ["color6"])
+    apply_alias(mut colors, "muted", ["color8", "dark_foreground"])
+    apply_alias(mut colors, "selection", ["selection_background", "color8", "background"])
+    apply_alias(mut colors, "orange", ["yellow"])
+}
+
+/// Reads a palette file, resolving aliases and deciding light or dark from
+/// `mode`, else `theme_type`, else a `light.mode` file beside it, else a light
+/// background.
+pub fn read_palette(path: str) -> Palette needs { std.sys.Fs } {
+    let colors: Map<str, Rgb> = Map.new()
+    let modes: Map<str, str> = Map.new()
+    // A `light.mode` file beside a palette that cannot be read decides nothing.
+    let text = std.sys.Fs.read_text(path) ?? ""
+    if text.is_empty() { return Palette { colors, light: false } }
+    for line in text.lines() {
+        match parse_line(line) {
+            .Some((key, ParsedValue.Color(rgb))) => { colors.insert(key, rgb) }
+            .Some((key, ParsedValue.Mode(mode))) => { modes.insert(key, mode) }
+            .None => {}
+        }
+    }
+    resolve_aliases(mut colors)
+    let mode: str = if modes.lookup("mode") is .Some(m) {
+        m
+    } else if modes.lookup("theme_type") is .Some(m) {
+        m
+    } else if light_mode_beside(path) {
+        "light"
+    } else if colors.lookup("background") is .Some(bg) {
+        if bg.r.to_u64() + bg.g.to_u64() + bg.b.to_u64() > 382 { "light" } else { "dark" }
+    } else {
+        ""
+    }
+    Palette { colors, light: mode == "light" }
+}
+
+@derive(Eq)
+pub struct Theme {
+    priv colors: Map<str, Rgb>
+    priv is_light: bool
+}
+
+/// Reads `<directory>/theme/colors.toml`. `light` is false when the palette is empty.
+pub fn Theme.load(directory: str) -> Theme needs { std.sys.Fs } {
+    let Palette { colors, light } = read_palette(std.path.join(directory, "theme/colors.toml"))
+    Theme { is_light: light && !colors.is_empty(), colors }
+}
+
+/// `$HOME/.local/state/omarchy/current`
+pub fn default_theme_directory() -> str needs { std.sys.Env } {
+    let home = std.sys.Env.var("HOME") ?? ""
+    std.path.join(home, ".local/state/omarchy/current")
+}
+
+/// True when the theme itself has background, foreground and accent.
+pub fn Theme.available(t: Theme) -> bool {
+    t.colors.contains("background") && t.colors.contains("foreground") && t.colors.contains("accent")
+}
+
+pub fn Theme.light(t: Theme) -> bool {
+    t.is_light
+}
+
+/// The theme's color, else the fallback palette's, else the fallback foreground.
+pub fn Theme.color(t: Theme, key: str) -> Rgb {
+    if t.colors.lookup(key) is .Some(color) { return color }
+    fallback_color(key)
+}
+
+pub fn Theme.accent(t: Theme) -> Rgb {
+    t.color("accent")
+}
+
+pub fn Theme.background(t: Theme) -> Rgb {
+    t.color("background")
+}
+
+pub fn Theme.foreground(t: Theme) -> Rgb {
+    t.color("foreground")
+}
+
+priv fn fallback_color(key: str) -> Rgb {
+    match key {
+        "accent" => Rgb { r: 255, g: 214, b: 10 },
+        "background" => Rgb { r: 14, g: 14, b: 16 },
+        "foreground" => Rgb { r: 230, g: 230, b: 233 },
+        "selection" => Rgb { r: 58, g: 58, b: 64 },
+        "muted" => Rgb { r: 92, g: 92, b: 102 },
+        "red" => Rgb { r: 247, g: 118, b: 142 },
+        "green" => Rgb { r: 158, g: 206, b: 106 },
+        "yellow" => Rgb { r: 224, g: 175, b: 104 },
+        "orange" => Rgb { r: 255, g: 158, b: 100 },
+        "blue" => Rgb { r: 122, g: 162, b: 247 },
+        "magenta" => Rgb { r: 187, g: 154, b: 247 },
+        "cyan" => Rgb { r: 125, g: 207, b: 255 },
+        _ => Rgb { r: 230, g: 230, b: 233 },
+    }
+}
+
+priv fn linear(v: f64) -> f64 {
+    if v <= 0.04045 { v / 12.92 } else { std.f64.pow((v + 0.055) / 1.055, 2.4) }
+}
+
+/// Black or white, whichever reads on the accent (WCAG relative luminance).
+pub fn Theme.accent_foreground(t: Theme) -> Rgb {
+    let c = t.accent()
+    let r = 0.2126 * linear(c.r.to_f64() / 255.0)
+    let g = 0.7152 * linear(c.g.to_f64() / 255.0)
+    let b = 0.0722 * linear(c.b.to_f64() / 255.0)
+    if r + g + b > 0.179 {
+        Rgb { r: 0, g: 0, b: 0 }
+    } else {
+        Rgb { r: 255, g: 255, b: 255 }
+    }
+}

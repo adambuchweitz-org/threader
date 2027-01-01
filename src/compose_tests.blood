@@ -1,0 +1,337 @@
+namespace threader
+
+priv fn compose_solid(w: u32, h: u32, c: Rgb) -> image.Image {
+    let pixels: Vec<u8> = Vec.filled(w.to_u64() * h.to_u64() * 4, 0)
+    let at = 0u64
+    let end = pixels.len()
+    while at < end {
+        pixels[at] = c.r
+        pixels[at + 1] = c.g
+        pixels[at + 2] = c.b
+        pixels[at + 3] = 255
+        at += 4
+    }
+    image.Image { w, h, pixels }
+}
+
+priv fn compose_put(mut img: image.Image, x: u32, y: u32, c: Rgb) {
+    let at = (y.to_u64() * img.w.to_u64() + x.to_u64()) * 4
+    img.pixels[at] = c.r
+    img.pixels[at + 1] = c.g
+    img.pixels[at + 2] = c.b
+    img.pixels[at + 3] = 255
+}
+
+priv fn compose_paint_rect(mut img: image.Image, x: u32, y: u32, w: u32, h: u32, c: Rgb) {
+    let row = y
+    while row < y + h {
+        let col = x
+        while col < x + w {
+            compose_put(mut img, col, row, c)
+            col += 1
+        }
+        row += 1
+    }
+}
+
+priv fn compose_crop(src: image.Image, x: u32, y: u32, w: u32, h: u32) -> image.Image {
+    let out = compose_solid(w, h, Rgb { r: 0, g: 0, b: 0 })
+    let row = 0u32
+    while row < h {
+        let col = 0u32
+        while col < w {
+            let at = (y.to_u64() + row.to_u64()) * src.w.to_u64() * 4 + (x.to_u64() + col.to_u64()) * 4
+            let dst = row.to_u64() * w.to_u64() * 4 + col.to_u64() * 4
+            out.pixels[dst] = src.pixels[at]
+            out.pixels[dst + 1] = src.pixels[at + 1]
+            out.pixels[dst + 2] = src.pixels[at + 2]
+            out.pixels[dst + 3] = src.pixels[at + 3]
+            col += 1
+        }
+        row += 1
+    }
+    out
+}
+
+priv fn compose_pixel(img: image.Image, x: u32, y: u32) -> Rgb {
+    let at = (y.to_u64() * img.w.to_u64() + x.to_u64()) * 4
+    Rgb { r: img.pixels[at], g: img.pixels[at + 1], b: img.pixels[at + 2] }
+}
+
+priv fn compose_alpha(img: image.Image, x: u32, y: u32) -> u8 {
+    let at = (y.to_u64() * img.w.to_u64() + x.to_u64()) * 4
+    img.pixels[at + 3]
+}
+
+priv fn compose_lightness(c: Rgb) -> u32 {
+    let hi = if c.r >= c.g && c.r >= c.b { c.r } else if c.g >= c.b { c.g } else { c.b }
+    let lo = if c.r <= c.g && c.r <= c.b { c.r } else if c.g <= c.b { c.g } else { c.b }
+    (hi.to_u32() + lo.to_u32()) / 2
+}
+
+priv fn compose_save_png(path: str, img: image.Image) needs { std.sys.Fs } fails { std.sys.IoError, image.Error } {
+    let bytes = image.png_encode(img)?
+    std.sys.Fs.write(path, bytes)?
+}
+
+priv fn compose_load_png(path: str) -> image.Image needs { std.sys.Fs } fails { std.sys.IoError, image.Error } {
+    let bytes = std.sys.Fs.read(path)?
+    image.decode(bytes, image.Caps.default())?
+}
+
+test "stack keeps pixels and order" {
+    provide { std.sys.Host } {
+        let td = std.test.TempDir.with_prefix("compose-stack")?
+        defer std.test.TempDir.close_quiet(move td)
+        let dir = std.test.TempDir.path(td)
+        let urls: Vec<str> = []
+        let i = 0u32
+        while i < 12 {
+            let img = compose_solid(10 + 2 * i, 5, Rgb { r: i.to_u8(), g: 0, b: 0 })
+            let path = std.path.join(dir, "${i}.png")
+            compose_save_png(path, img)?
+            urls.push(path)
+            i += 1
+        }
+        let result = compose_files([urls[4].clone(), urls[2].clone(), urls[3].clone()], Options { crop: false, merge: false })?
+        assert result.image.w == 122 && result.image.h == 263
+        assert compose_pixel(result.image, 52, 52) == Rgb { r: 4, g: 0, b: 0 }
+        assert compose_pixel(result.image, 52, 129) == Rgb { r: 2, g: 0, b: 0 }
+        assert compose_pixel(result.image, 52, 206) == Rgb { r: 3, g: 0, b: 0 }
+        std.sys.Fs.remove(urls[2])?
+        let failed = try {
+            let _ = compose_files([urls[4].clone(), urls[2].clone()], Options { crop: true, merge: false })?
+            false
+        } catch {
+            ComposeError.Unreadable { name } => name == "2.png",
+            ComposeError.TooLarge => false,
+        }
+        assert failed
+    }
+}
+
+test "matching black cards have visible edges" {
+    provide { std.sys.Host } {
+        let td = std.test.TempDir.with_prefix("compose-dark")?
+        defer std.test.TempDir.close_quiet(move td)
+        let path = std.test.TempDir.join(td, "dark.png")?
+        for paper in [Rgb { r: 0, g: 0, b: 0 }, Rgb { r: 16, g: 18, b: 20 }] {
+            let shot = compose_solid(100, 60, paper)
+            compose_save_png(path, shot)?
+            let result = compose_files([path.clone()], Options { crop: false, merge: false })?
+            assert result.rows.len() == 1
+            let card = result.rows[0]
+            let y = (card.y + (card.y + card.h - 1)) / 2
+            assert compose_pixel(result.image, 0, y.to_u32()) == paper
+            assert compose_pixel(result.image, card.x.to_u32(), y.to_u32()) == paper
+            assert compose_lightness(compose_pixel(result.image, (card.x - 2).to_u32(), y.to_u32()))
+                > compose_lightness(paper)
+        }
+    }
+}
+
+test "crop keeps text aligned" {
+    provide { std.sys.Host } {
+        let td = std.test.TempDir.with_prefix("compose-crop")?
+        defer std.test.TempDir.close_quiet(move td)
+        let path_a = std.test.TempDir.join(td, "a.png")?
+        let path_b = std.test.TempDir.join(td, "b.png")?
+        for dark in [false, true] {
+            let paper = if dark { Rgb { r: 24, g: 33, b: 43 } } else { Rgb { r: 255, g: 255, b: 255 } }
+            let ink = if dark { Rgb { r: 255, g: 255, b: 255 } } else { Rgb { r: 0, g: 0, b: 0 } }
+            let a = compose_solid(140, 80, paper)
+            compose_paint_rect(mut a, 17, 20, 70, 12, ink)
+            let b_paper = if dark { Rgb { r: 27, g: 36, b: 46 } } else { Rgb { r: 252, g: 252, b: 252 } }
+            let b = compose_solid(100, 60, b_paper)
+            compose_put(mut b, 9, 0, ink)
+            let b_dot = if dark { Rgb { r: 15, g: 15, b: 15 } } else { Rgb { r: 240, g: 240, b: 240 } }
+            compose_put(mut b, 39, 7, b_dot)
+            compose_save_png(path_a, a)?
+            compose_save_png(path_b, b)?
+            let result = compose_files([path_a.clone(), path_b.clone()], Options { crop: true, merge: false })?
+            assert result.image.w == 174 && result.image.h == 196
+            assert result.rows.len() == 2
+            for rect in result.rows { assert rect.w == 110 }
+            assert compose_pixel(result.image, 51, 52) == paper
+            assert compose_pixel(result.image, 52, 52) == ink
+            assert compose_pixel(result.image, 121, 63) == ink
+            assert compose_pixel(result.image, 52, 136) == ink
+            assert compose_pixel(result.image, 53, 137) == compose_pixel(b, 10, 1)
+            assert compose_pixel(result.image, 82, 143) == compose_pixel(b, 39, 7)
+            assert result.rows[1].y - (result.rows[0].y + result.rows[0].h) == 32
+            assert compose_pixel(result.image, 0, 0) == paper
+            assert compose_pixel(result.image, 87, 32) == paper
+            let canvas = paper
+            for card in result.rows {
+                assert card.x == 32
+                assert result.image.w.to_i32() - card.x - card.w == 32
+                let cy = card.y + (card.h - 1) / 2
+                assert compose_pixel(result.image, 0, cy.to_u32()) == canvas
+                assert compose_lightness(compose_pixel(result.image, (card.x - 2).to_u32(), cy.to_u32()))
+                    < compose_lightness(canvas)
+                assert compose_lightness(compose_pixel(result.image, (card.x + card.w + 1).to_u32(), cy.to_u32()))
+                    < compose_lightness(canvas)
+                assert compose_lightness(compose_pixel(result.image, (card.x + 25).to_u32(), (card.y - 3).to_u32()))
+                    < compose_lightness(canvas)
+                assert compose_lightness(compose_pixel(result.image, (card.x + 25).to_u32(), (card.y + card.h + 2).to_u32()))
+                    < compose_lightness(canvas)
+            }
+            assert result.rows[0].y == 32
+            assert result.image.h.to_i32() - (result.rows[1].y + result.rows[1].h) == 32
+            assert compose_pixel(result.image, 87, result.image.h - 1) == canvas
+            let connector = if dark { Rgb { r: 177, g: 185, b: 198 } } else { Rgb { r: 52, g: 66, b: 96 } }
+            let y = 84u32
+            while y < 116 {
+                assert compose_pixel(result.image, 87, y) == connector
+                assert compose_pixel(result.image, 10, y) == paper
+                y += 1
+            }
+            let green = Rgb { r: 0, g: 255, b: 0 }
+            let h0 = highlighted(result, .Some(0), green)
+            assert compose_pixel(h0, 87, 84) == green
+            let h1 = highlighted(result, .Some(1), green)
+            assert compose_pixel(h1, 87, 115) == green
+            assert compose_pixel(result.image, 87, 84) != green
+            let uncropped = compose_files([path_a.clone(), path_b.clone()], Options { crop: false, merge: false })?
+            assert uncropped.image.w == 244 && uncropped.image.h == 316
+        }
+    }
+}
+
+test "mixed window backgrounds" {
+    provide { std.sys.Host } {
+        let td = std.test.TempDir.with_prefix("compose-mixed")?
+        defer std.test.TempDir.close_quiet(move td)
+        let mint_path = std.test.TempDir.join(td, "mint.png")?
+        let cream_path = std.test.TempDir.join(td, "cream.png")?
+        let transparent_path = std.test.TempDir.join(td, "transparent.png")?
+        let mint = Rgb { r: 189, g: 245, b: 214 }
+        let cream = Rgb { r: 243, g: 240, b: 232 }
+        let green = Rgb { r: 0, g: 255, b: 0 }
+        let black = Rgb { r: 0, g: 0, b: 0 }
+        let red = Rgb { r: 255, g: 0, b: 0 }
+        let mint_img = compose_solid(160, 100, mint)
+        compose_save_png(mint_path, mint_img)?
+        let cream_img = compose_solid(160, 100, cream)
+        compose_paint_rect(mut cream_img, 0, 0, 160, 1, green)
+        compose_paint_rect(mut cream_img, 159, 0, 1, 100, black)
+        for x in [0u32, 156u32] {
+            for y in [0u32, 96u32] { compose_paint_rect(mut cream_img, x, y, 4, 4, black) }
+        }
+        compose_paint_rect(mut cream_img, 4, 4, 8, 8, red)
+        compose_put(mut cream_img, 5, 5, black)
+        compose_put(mut cream_img, 80, 1, black)
+        compose_save_png(cream_path, cream_img)?
+
+        let cream_only = compose_files([cream_path.clone()], Options { crop: true, merge: false })?
+        assert cream_only.background == cream
+        assert compose_pixel(cream_only.image, 0, 0) == cream
+        let swapped = compose_files([cream_path.clone(), mint_path.clone()], Options { crop: true, merge: false })?
+        assert swapped.background == mint
+        let result = compose_files([mint_path.clone(), cream_path.clone()], Options { crop: true, merge: false })?
+        let last = result.rows[1]
+        let origin_x = (last.x + 20).to_u32()
+        let origin_y = (last.y + 20).to_u32()
+        for offset in [(-5i32, 50i32), (0, 0), (3, 3), (1, 98), (80, 0)] {
+            assert compose_pixel(result.image, (origin_x.to_i32() + offset.0).to_u32(), (origin_y.to_i32() + offset.1).to_u32()) == cream
+        }
+        for offset in [(5i32, 5i32), (80, 1), (159, 50)] {
+            assert compose_pixel(result.image, (origin_x.to_i32() + offset.0).to_u32(), (origin_y.to_i32() + offset.1).to_u32()) == black
+        }
+        assert compose_pixel(result.image, origin_x + 4, origin_y + 4) == red
+
+        let uncropped = compose_files([mint_path.clone(), cream_path.clone()], Options { crop: false, merge: false })?
+        let u_last = uncropped.rows[1]
+        let ux = (u_last.x + 20).to_u32()
+        let uy = (u_last.y + 20).to_u32()
+        let y = 0u32
+        while y < 100 {
+            let x = 0u32
+            while x < 160 {
+                let at = (uy.to_u64() + y.to_u64()) * uncropped.image.w.to_u64() * 4 + (ux.to_u64() + x.to_u64()) * 4
+                let src = y.to_u64() * 160 * 4 + x.to_u64() * 4
+                assert uncropped.image.pixels[at] == cream_img.pixels[src]
+                assert uncropped.image.pixels[at + 1] == cream_img.pixels[src + 1]
+                assert uncropped.image.pixels[at + 2] == cream_img.pixels[src + 2]
+                assert uncropped.image.pixels[at + 3] == cream_img.pixels[src + 3]
+                x += 1
+            }
+            y += 1
+        }
+
+        let transparent = image.Image { w: 160, h: 100, pixels: Vec.filled(160 * 100 * 4, 0) }
+        compose_save_png(transparent_path, transparent)?
+        let clear = compose_files([transparent_path], Options { crop: true, merge: false })?
+        assert clear.background == Rgb { r: 238, g: 243, b: 249 }
+    }
+}
+
+test "only merge matching rows" {
+    provide { std.sys.Host } {
+        let td = std.test.TempDir.with_prefix("compose-merge")?
+        defer std.test.TempDir.close_quiet(move td)
+        let scene = compose_solid(120, 120, Rgb { r: 255, g: 255, b: 255 })
+        for start in [10u32, 50u32, 90u32] {
+            let y = start
+            while y < start + 16 {
+                let x = 10u32
+                while x < 40 + y % 9 {
+                    compose_put(mut scene, x, y, Rgb { r: y.to_u8(), g: 30, b: 20 })
+                    x += 1
+                }
+                y += 1
+            }
+        }
+        let urls: Vec<str> = []
+        for i in 0..2u32 {
+            let path = std.test.TempDir.join(td, "${i}.png")?
+            let piece = compose_crop(scene, 0, i * 40, 120, 80)
+            compose_save_png(path, piece)?
+            urls.push(path)
+            let loaded = compose_load_png(urls[urls.len() - 1])?
+            assert count_lines(loaded) == 2
+        }
+        let unmerged = compose_files(urls, Options { crop: true, merge: false })?
+        assert unmerged.image.h == 288
+        let merged = compose_files(urls, Options { crop: true, merge: true })?
+        assert merged.image.h == 248
+        assert compose_pixel(merged.image, 52, 180) == Rgb { r: 90, g: 30, b: 20 }
+        let reversed = urls.clone()
+        reversed.reverse()
+        let reversed_result = compose_files(reversed, Options { crop: true, merge: true })?
+        assert reversed_result.image.h == 288
+    }
+}
+
+test "compose rejects oversized inputs from the header" {
+    provide { std.sys.Host } {
+        let td = std.test.TempDir.with_prefix("compose-large")?
+        defer std.test.TempDir.close_quiet(move td)
+        let path = std.test.TempDir.join(td, "huge.bmp")?
+        let bytes: Vec<u8> = Vec.filled(54, 0)
+        bytes[0] = 'B'
+        bytes[1] = 'M'
+        std.bytes.store_u32_le_slice(mut bytes, 10, 54)
+        std.bytes.store_u32_le_slice(mut bytes, 14, 40)
+        std.bytes.store_u32_le_slice(mut bytes, 18, 10000)
+        std.bytes.store_u32_le_slice(mut bytes, 22, 10001)
+        std.bytes.store_u16_le_slice(mut bytes, 26, 1)
+        std.bytes.store_u16_le_slice(mut bytes, 28, 24)
+        std.sys.Fs.write(path, bytes)?
+        let failed = try {
+            let _ = compose_files([path.clone()], Options { crop: true, merge: false })?
+            false
+        } catch {
+            ComposeError.TooLarge => true,
+            ComposeError.Unreadable { .. } => false,
+        }
+        assert failed
+    }
+}
+
+test "all composed pixels are opaque" {
+    let result = compose([compose_solid(30, 20, Rgb { r: 200, g: 100, b: 50 })], Options { crop: false, merge: false })?
+    assert compose_alpha(result.image, 0, 0) == 255
+    assert compose_alpha(result.image, result.image.w - 1, result.image.h - 1) == 255
+    assert compose_alpha(result.image, 40, 40) == 255
+}

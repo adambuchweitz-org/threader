@@ -1,0 +1,90 @@
+namespace threader
+
+priv fn look_theme(palette: str) -> Theme needs { std.sys.Fs } fails { std.sys.IoError } {
+    write_theme("/look", palette)?
+    Theme.load("/look")
+}
+
+test "mix blends in sRGB and rounds" {
+    let white = Rgb { r: 255, g: 255, b: 255 }
+    let black = Rgb { r: 0, g: 0, b: 0 }
+    assert white.mix(black, 0.0) == white
+    assert white.mix(black, 1.0) == black
+    assert white.mix(black, 0.22) == Rgb { r: 199, g: 199, b: 199 }
+    assert black.mix(Rgb { r: 10, g: 100, b: 250 }, 0.5) == Rgb { r: 5, g: 50, b: 125 }
+}
+
+test "without a theme the window keeps the light palette" {
+    provide { std.sys.MemFs } {
+        let look = Look.of(Theme.load("/missing"), true)
+        assert !look.themed
+        assert !look.dark
+        assert look.panel == Rgb { r: 255, g: 255, b: 255 }
+        assert look.ink == Rgb { r: 0x17, g: 0x22, b: 0x35 }
+        assert look.accent == Rgb { r: 0x19, g: 0x62, b: 0xf6 }
+        assert look.line == Rgb { r: 0xdc, g: 0xe2, b: 0xec }
+    }
+}
+
+test "a theme only applies on Linux" {
+    provide { std.sys.MemFs } {
+        let theme = look_theme("accent = \"#ff0000\"\nbackground = \"#000000\"\nforeground = \"#ffffff\"\n")?
+        assert theme.available()
+        assert !Look.of(theme, false).themed
+        let look = Look.of(theme, true)
+        assert look.themed
+        assert look.dark
+        assert look.panel == Rgb { r: 0, g: 0, b: 0 }
+        assert look.accent == Rgb { r: 255, g: 0, b: 0 }
+        assert look.muted == Rgb { r: 199, g: 199, b: 199 }
+        assert look.line == Rgb { r: 56, g: 56, b: 56 }
+        assert look.selected_tile == Rgb { r: 56, g: 0, b: 0 }
+        assert look.picked_thumb == look.selected_tile
+        assert look.idle_thumb == look.canvas
+        assert look.toggle_off == look.disabled_ink
+    }
+}
+
+test "a light theme is not dark" {
+    provide { std.sys.MemFs } {
+        let theme = look_theme("accent = \"#0000ff\"\nbackground = \"#ffffff\"\nforeground = \"#000000\"\n")?
+        assert !Look.of(theme, true).dark
+    }
+}
+
+test "the board follows the image background" {
+    provide { std.sys.MemFs } {
+        let look = Look.of(Theme.load("/missing"), true)
+        let empty = look.board(.None)
+        assert empty.color == look.canvas
+        assert !empty.dark
+        assert empty.dots == look.dots
+        assert empty.foreground == Rgb { r: 0x17, g: 0x22, b: 0x35 }
+
+        let dark = look.board(.Some(Rgb { r: 20, g: 20, b: 30 }))
+        assert dark.dark
+        assert dark.foreground == Rgb { r: 0xf1, g: 0xf4, b: 0xfa }
+        assert dark.secondary == Rgb { r: 0xb1, g: 0xb9, b: 0xc6 }
+        assert dark.dots == Rgb { r: 20, g: 20, b: 30 }.mix(dark.foreground, 0.12)
+
+        // Green weighs most: a mid green board is light, a mid blue one is dark.
+        assert !look.board(.Some(Rgb { r: 0, g: 255, b: 0 })).dark
+        assert look.board(.Some(Rgb { r: 0, g: 0, b: 255 })).dark
+    }
+}
+
+test "near-black boards glow instead of casting shadows" {
+    provide { std.sys.MemFs } {
+        let look = Look.of(Theme.load("/missing"), true)
+        let (glow, glow_alpha) = look.board(.Some(Rgb { r: 10, g: 10, b: 10 })).shadow(false)
+        assert glow == Rgb { r: 255, g: 255, b: 255 }
+        assert glow_alpha == 3.0 / 255.0
+        let (shade, light_alpha) = look.board(.Some(Rgb { r: 240, g: 240, b: 240 })).shadow(false)
+        assert shade == Rgb { r: 0, g: 0, b: 0 }
+        assert light_alpha == 0.035
+        let (_, dark_alpha) = look.board(.Some(Rgb { r: 40, g: 40, b: 60 })).shadow(false)
+        assert dark_alpha == 0.055
+        let (_, held_alpha) = look.board(.Some(Rgb { r: 240, g: 240, b: 240 })).shadow(true)
+        assert held_alpha == 0.075
+    }
+}

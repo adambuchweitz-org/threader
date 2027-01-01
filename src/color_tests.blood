@@ -1,0 +1,11 @@
+namespace threader
+
+test "hex colors parse in either case" {
+    assert Rgb.from_hex("#FFd60a") == .Some(Rgb { r: 255, g: 214, b: 10 })
+}
+
+test "malformed hex colors are refused" {
+    assert Rgb.from_hex("#ffd60") == .None
+    assert Rgb.from_hex("ffd60a0") == .None
+    assert Rgb.from_hex("#ffd60g") == .None
+}

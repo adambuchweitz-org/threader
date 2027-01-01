@@ -1,0 +1,515 @@
+namespace threader
+
+test "translator falls back to English" {
+    provide { std.sys.MemFs } {
+        let language = read_language("/missing/language")
+        assert language == "en"
+        let c = Catalog.load(language)
+        assert Catalog.language(c) == "en"
+        assert Catalog.tr(c, "Save") == "Save"
+        assert Catalog.tr(c, "Auto crop") == "Auto crop"
+    }
+}
+
+test "translator follows the language file" {
+    provide { std.sys.MemFs } {
+        std.sys.write_text("/language", "pt-BR\n")?
+        let language = read_language("/language")
+        assert language == "pt-BR"
+        let pt = r#"{"Save": "Guardar", "Open": "Abrir"}"#
+        let pt_br = r#"{"Save": "Salvar"}"#
+        let c = i18n_load_from_sources(language, [("pt", pt), ("pt-BR", pt_br)])
+        assert Catalog.language(c) == "pt-BR"
+        assert Catalog.tr(c, "Save") == "Salvar"
+        assert Catalog.tr(c, "Open") == "Abrir"
+        assert Catalog.tr(c, "Quit") == "Quit"
+    }
+}
+
+test "translator sees a first pick" {
+    provide { std.sys.MemFs } {
+        let path = "/omarchy/language"
+        assert read_language(path) == "en"
+        std.sys.Fs.make_dir_all("/omarchy")?
+        std.sys.write_text(path, "da\n")?
+        let c = Catalog.load(read_language(path))
+        assert Catalog.tr(c, "Auto crop") == "Beskær automatisk"
+        assert Catalog.tr(c, "Clear") == "Ryd"
+        assert Catalog.tr(c, "Save") == "Save"
+    }
+}
+
+test "translator picks plural forms" {
+    provide { std.sys.MemFs } {
+        std.sys.write_text("/language", "ru\n")?
+        let en = r#"{"%Ln clips": {"one": "%Ln clip", "other": "%Ln clips"}, "%Ln files": {"one": "%Ln file", "other": "%Ln files"}}"#
+        let ru = r#"{"%Ln clips": {"one": "%Ln клип", "few": "%Ln клипа", "many": "%Ln клипов", "other": "%Ln клипа"}}"#
+        let c = i18n_load_from_sources(read_language("/language"), [("en", en), ("ru", ru)])
+        assert Catalog.tr_count(c, "%Ln clips", 21) == "21 клип"
+        assert Catalog.tr_count(c, "%Ln clips", 22) == "22 клипа"
+        assert Catalog.tr_count(c, "%Ln clips", 25) == "25 клипов"
+        // An untranslated counted string falls back to English, with English rules.
+        assert Catalog.tr_count(c, "%Ln files", 21) == "21 files"
+        assert Catalog.tr_count(c, "%Ln files", 1) == "1 file"
+    }
+}
+
+test "english catalog lists every string" {
+    provide { std.sys.SystemFs } {
+        let english = std.json.Value.parse(CATALOG_EN)?
+        let problems = Vec.new<str>()
+        if english is .Object { keys: keys, values: values } {
+            for i in 0..keys.len() {
+                let key: str = keys.get(i)
+                let value = values.get(i)
+                if value is .Str { value: text } {
+                    if text != key {
+                        problems.push("should be itself: $key")
+                    }
+                } else if value is .Object { keys: form_keys, values: form_values } {
+                    let has_one = false
+                    let has_other = false
+                    let other_text = ""
+                    for j in 0..form_keys.len() {
+                        let form_key: str = form_keys.get(j)
+                        let form_value = form_values.get(j)
+                        if form_key == "one" {
+                            has_one = true
+                        } else if form_key == "other" {
+                            has_other = true
+                            if form_value is .Str { value: t } {
+                                other_text = t.clone()
+                            }
+                        }
+                    }
+                    if !has_one || !has_other || form_keys.len() != 2 {
+                        problems.push("counted, so needs its one and other forms: $key")
+                    } else if other_text != key {
+                        problems.push("should be itself: $key")
+                    }
+                } else {
+                    problems.push("not a string or plural forms: $key")
+                }
+            }
+        } else {
+            problems.push("English catalog is not an object")
+        }
+        let entries = std.sys.Fs.list("src")?
+        if entries.is_empty() {
+            problems.push("src is empty: the test must run from the repo root")
+        }
+        for entry in entries {
+            if !entry.name.ends_with(".blood") || entry.name.ends_with("_tests.blood")
+                || entry.name == "catalogs.blood" {
+                continue
+            }
+            let source = std.sys.Fs.read_text(std.path.join("src", entry.name))?
+            for literal in i18n_tr_literals(source) {
+                if english.get_view(literal) is .None {
+                    problems.push("missing from en catalog: $literal (in ${entry.name})")
+                }
+            }
+        }
+        assert std.text.join(problems, "\n") == ""
+    }
+}
+
+test "catalogs match the English one" {
+    let english = std.json.Value.parse(CATALOG_EN)?
+    let problems = Vec.new<str>()
+    for pair in bundled_catalogs() {
+        let code: str = pair.0
+        if code == "en" {
+            continue
+        }
+        let catalog = std.json.Value.parse(pair.1)?
+        if catalog is .Object { keys: keys, values: values } {
+            if keys.len() == 0 {
+                problems.push("$code: not a JSON object, or empty")
+            }
+            for i in 0..keys.len() {
+                let key: str = keys.get(i)
+                let value = values.get(i)
+                let source = english.get_view(key)
+                if source is .Some(source_value) {
+                    if source_value is .Str { value: _ } {
+                        if value is .Str { value: text } {
+                            if text.is_empty() {
+                                problems.push("$code: $key: needs a translation string")
+                            }
+                        } else {
+                            problems.push("$code: $key: needs a translation string")
+                        }
+                    } else if source_value is .Object { .. } {
+                        if value is .Object { keys: form_keys, values: form_values } {
+                            let has_other = false
+                            for j in 0..form_keys.len() {
+                                if form_keys.get(j) == "other" {
+                                    if form_values.get(j) is .Str { value: other } {
+                                        if !other.is_empty() {
+                                            has_other = true
+                                        }
+                                    }
+                                }
+                            }
+                            if !has_other {
+                                problems.push("$code: $key: needs its other form")
+                            }
+                        } else {
+                            problems.push("$code: $key: needs plural forms")
+                        }
+                    } else {
+                        problems.push("$code: $key: English value has unexpected kind")
+                    }
+                } else {
+                    problems.push("$code: $key: not in en catalog")
+                }
+            }
+        } else {
+            problems.push("$code: not a JSON object")
+        }
+    }
+    assert std.text.join(problems, "\n") == ""
+}
+
+test "plural categories follow CLDR rules" {
+    assert plural_category("ru", 21) == "one"
+    assert plural_category("ru", 11) == "many"
+    assert plural_category("ru", 22) == "few"
+    assert plural_category("ru", 25) == "many"
+    assert plural_category("ru", -22) == "few"
+    assert plural_category("uk", 1) == "one"
+    assert plural_category("pl", 22) == "few"
+    assert plural_category("pl", 12) == "many"
+    assert plural_category("pl", 1) == "one"
+    assert plural_category("ar", 0) == "zero"
+    assert plural_category("ar", 1) == "one"
+    assert plural_category("ar", 2) == "two"
+    assert plural_category("ar", 3) == "few"
+    assert plural_category("ar", 11) == "many"
+    assert plural_category("ar", 100) == "other"
+    assert plural_category("sl", 1) == "one"
+    assert plural_category("sl", 2) == "two"
+    assert plural_category("sl", 3) == "few"
+    assert plural_category("sl", 101) == "one"
+    assert plural_category("sl", 100) == "other"
+    assert plural_category("lt", 11) == "other"
+    assert plural_category("lt", 21) == "one"
+    assert plural_category("lt", 22) == "few"
+    assert plural_category("lv", 0) == "zero"
+    assert plural_category("lv", 11) == "zero"
+    assert plural_category("lv", 21) == "one"
+    assert plural_category("lv", 2) == "other"
+    assert plural_category("ro", 1) == "one"
+    assert plural_category("ro", 0) == "few"
+    assert plural_category("ro", 20) == "other"
+    assert plural_category("ro", 101) == "few"
+    assert plural_category("ro", 200) == "other"
+    assert plural_category("he", 1) == "one"
+    assert plural_category("he", 2) == "two"
+    assert plural_category("he", 3) == "other"
+    assert plural_category("ga", 1) == "one"
+    assert plural_category("ga", 2) == "two"
+    assert plural_category("ga", 3) == "few"
+    assert plural_category("ga", 7) == "many"
+    assert plural_category("ga", 11) == "other"
+    assert plural_category("fr", 0) == "one"
+    assert plural_category("fr", 1) == "one"
+    assert plural_category("fr", 1000000) == "many"
+    assert plural_category("fr", 2) == "other"
+    assert plural_category("pt-BR", 0) == "one"
+    assert plural_category("pt", 0) == "other"
+    assert plural_category("pt", 1000000) == "many"
+    assert plural_category("es-MX", 1) == "one"
+    assert plural_category("ca", 1) == "one"
+    assert plural_category("it", 1) == "one"
+    assert plural_category("fil", 4) == "other"
+    assert plural_category("fil", 5) == "one"
+    assert plural_category("is", 21) == "one"
+    assert plural_category("is", 11) == "other"
+    assert plural_category("cs", 1) == "one"
+    assert plural_category("cs", 3) == "few"
+    assert plural_category("cs", 5) == "other"
+    assert plural_category("sk", 3) == "few"
+    assert plural_category("hr", 21) == "one"
+    assert plural_category("sr", 22) == "few"
+    assert plural_category("hi", 0) == "one"
+    assert plural_category("hi", 2) == "other"
+    assert plural_category("ja", 1) == "other"
+    assert plural_category("ko", 1) == "other"
+    assert plural_category("zh-CN", 1) == "other"
+    assert plural_category("zh-TW", 1) == "other"
+    assert plural_category("th", 1) == "other"
+    assert plural_category("vi", 1) == "other"
+    assert plural_category("id", 1) == "other"
+    assert plural_category("ms", 1) == "other"
+    assert plural_category("en", 1) == "one"
+    assert plural_category("en", 0) == "other"
+}
+
+test "right-to-left languages are recognized" {
+    assert is_right_to_left("ar")
+    assert is_right_to_left("ar-EG")
+    assert is_right_to_left("he")
+    assert is_right_to_left("he-IL")
+    assert is_right_to_left("fa")
+    assert is_right_to_left("fa-IR")
+    assert is_right_to_left("ur")
+    assert is_right_to_left("ur-PK")
+    assert !is_right_to_left("en")
+    assert !is_right_to_left("da-DK")
+    assert !is_right_to_left("")
+    assert !is_right_to_left("arb")
+}
+
+test "language file accepts only one registry code" {
+    provide { std.sys.MemFs } {
+        assert read_language("/none") == "en"
+        std.sys.write_text("/code", "  da  \nignored\n")?
+        assert read_language("/code") == "da"
+        std.sys.write_text("/code", "eng\n")?
+        assert read_language("/code") == "eng"
+        std.sys.write_text("/code", "pt-BR\r\n")?
+        assert read_language("/code") == "pt-BR"
+        std.sys.write_text("/code", "zh-hans\n")?
+        assert read_language("/code") == "en"
+        std.sys.write_text("/code", "EN\n")?
+        assert read_language("/code") == "en"
+        std.sys.write_text("/code", "e\n")?
+        assert read_language("/code") == "en"
+        std.sys.write_text("/code", "abcd\n")?
+        assert read_language("/code") == "en"
+        std.sys.write_text("/code", "da-1a\n")?
+        assert read_language("/code") == "en"
+        std.sys.write_text("/code", "da-12\n")?
+        assert read_language("/code") == "en"
+        std.sys.write_text("/code", "")?
+        assert read_language("/code") == "en"
+        std.sys.write_text("/code", "da\nmore\n")?
+        assert read_language("/code") == "da"
+    }
+}
+
+test "default language file sits under HOME" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("HOME", "/home/adam")
+        assert default_language_file() == "/home/adam/.config/omarchy/language"
+    }
+    provide { std.sys.Env.Test } {
+        assert default_language_file() == "/.config/omarchy/language"
+    }
+}
+
+test "bundled catalogs translate and format arguments" {
+    let en = Catalog.load("en")
+    assert Catalog.language(en) == "en"
+    assert Catalog.tr_arg(en, "%1 selected", "3") == "3 selected"
+    assert Catalog.tr_arg(en, "Cannot read %1", "shot.png") == "Cannot read shot.png"
+    let da = Catalog.load("da")
+    assert Catalog.language(da) == "da"
+    assert Catalog.tr(da, "Auto crop") == "Beskær automatisk"
+    assert Catalog.tr_count(da, "%Ln lines", 1) == "1 linje"
+    assert Catalog.tr_count(da, "%Ln lines", 2) == "2 linjer"
+    assert Catalog.tr_arg(da, "%1 selected", "3") == "3 valgt"
+    let da_dk = Catalog.load("da-DK")
+    assert Catalog.language(da_dk) == "da-DK"
+    assert Catalog.tr(da_dk, "Auto crop") == "Beskær automatisk"
+    let pt = Catalog.load("pt-BR")
+    assert Catalog.language(pt) == "pt-BR"
+    assert Catalog.tr(pt, "Auto crop") == "Auto crop"
+    assert Catalog.tr_count(pt, "%Ln lines", 1) == "1 line"
+    assert Catalog.tr_count(pt, "%Ln missing", 2) == "2 missing"
+}
+
+test "translation literal extractor reads only tr calls" {
+    let sample = r#"let a = c.tr("Save")
+let b = c.tr_count("%Ln lines", 2)
+let c = c.tr_arg("Cannot read %1", path)
+// c.tr("Commented out")
+let s = ".tr(\"Not a call\")"
+let d = c.tr("Quoted \"key\"\n")
+let e = c.tr(not_a_literal)
+let f = c.tr(
+    "Wrapped")
+"#
+    let found = i18n_tr_literals(sample)
+    assert found.len() == 5
+    assert found[0] == "Save"
+    assert found[1] == "%Ln lines"
+    assert found[2] == "Cannot read %1"
+    assert found[3] == "Quoted \"key\"\n"
+    assert found[4] == "Wrapped"
+}
+
+priv fn i18n_tr_literals(code: str) -> Vec<str> {
+    let found = Vec.new<str>()
+    let n = code.len()
+    let i = 0
+    while i < n {
+        let c = code.byte(i)
+        if c == '/' && i + 1 < n && code.byte(i + 1) == '/' {
+            i += 2
+            while i < n && code.byte(i) != '\n' {
+                i += 1
+            }
+        } else if c == '"' && i + 2 < n && code.byte(i + 1) == '"' && code.byte(i + 2) == '"' {
+            i = i18n_skip_triple_string(code, i)
+        } else if c == '"' || c == '\'' {
+            i = i18n_skip_quoted(code, i)
+        } else if c == 'r' && i18n_raw_prefix_len(code, i) is .Some(_) {
+            i = i18n_skip_raw_string(code, i)
+        } else if c == '.' {
+            if i18n_tr_call_length(code, i) is .Some(len) {
+                let at = i18n_skip_space(code, i + len)
+                if at < n && code.byte(at) == '"' {
+                    let (literal, next) = i18n_read_string_literal(code, at)
+                    found.push(literal)
+                    i = next
+                } else {
+                    i += 1
+                }
+            } else {
+                i += 1
+            }
+        } else {
+            i += 1
+        }
+    }
+    found
+}
+
+priv fn i18n_tr_call_length(code: str, at: u64) -> Option<u64> {
+    if at + 4 <= code.len() && std.text.matches_at(code, at, ".tr(") {
+        return .Some(4)
+    }
+    if at + 10 <= code.len() && std.text.matches_at(code, at, ".tr_count(") {
+        return .Some(10)
+    }
+    if at + 8 <= code.len() && std.text.matches_at(code, at, ".tr_arg(") {
+        return .Some(8)
+    }
+    .None
+}
+
+priv fn i18n_skip_space(code: str, start: u64) -> u64 {
+    let n = code.len()
+    let i = start
+    while i < n {
+        let c = code.byte(i)
+        if c == ' ' || c == '\t' || c == '\n' || c == '\r' {
+            i += 1
+        } else {
+            return i
+        }
+    }
+    i
+}
+
+priv fn i18n_skip_quoted(code: str, start: u64) -> u64 {
+    let n = code.len()
+    let quote = code.byte(start)
+    let i = start + 1
+    while i < n {
+        let c = code.byte(i)
+        if c == '\\' && i + 1 < n {
+            i += 2
+        } else if c == quote {
+            return i + 1
+        } else {
+            i += 1
+        }
+    }
+    n
+}
+
+priv fn i18n_skip_triple_string(code: str, start: u64) -> u64 {
+    let n = code.len()
+    let i = start + 3
+    while i + 2 < n {
+        if code.byte(i) == '"' && code.byte(i + 1) == '"' && code.byte(i + 2) == '"' {
+            return i + 3
+        }
+        i += 1
+    }
+    n
+}
+
+priv fn i18n_raw_prefix_len(code: str, at: u64) -> Option<u64> {
+    if at + 1 >= code.len() || code.byte(at) != 'r' {
+        return .None
+    }
+    if code.byte(at + 1) == '"' {
+        return .Some(2)
+    }
+    if code.byte(at + 1) != '#' {
+        return .None
+    }
+    let i = at + 1
+    while i < code.len() && code.byte(i) == '#' {
+        i += 1
+    }
+    if i < code.len() && code.byte(i) == '"' {
+        return .Some(i + 1 - at)
+    }
+    .None
+}
+
+priv fn i18n_skip_raw_string(code: str, at: u64) -> u64 {
+    let prefix = i18n_raw_prefix_len(code, at) ?? 2
+    let hashes = prefix - 2
+    let n = code.len()
+    let i = at + prefix
+    while i < n {
+        if code.byte(i) == '"' && i18n_raw_closes_at(code, i + 1, hashes) {
+            return i + 1 + hashes
+        }
+        i += 1
+    }
+    n
+}
+
+priv fn i18n_raw_closes_at(code: str, at: u64, hashes: u64) -> bool {
+    if at + hashes > code.len() {
+        return false
+    }
+    let i = 0
+    while i < hashes {
+        if code.byte(at + i) != '#' {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn i18n_read_string_literal(code: str, start: u64) -> (str, u64) {
+    let out = std.bytes.Bytes.new()
+    let n = code.len()
+    let i = start + 1
+    while i < n {
+        let c = code.byte(i)
+        if c == '"' {
+            return (out.to_str() ?? "", i + 1)
+        }
+        if c == '\\' && i + 1 < n {
+            i += 1
+            let escaped = code.byte(i)
+            if escaped == 'n' {
+                out.push_byte('\n')
+            } else if escaped == 't' {
+                out.push_byte('\t')
+            } else if escaped == 'r' {
+                out.push_byte('\r')
+            } else if escaped == '0' {
+                out.push_byte(0)
+            } else {
+                out.push_byte(escaped)
+            }
+            i += 1
+        } else {
+            out.push_byte(c)
+            i += 1
+        }
+    }
+    (out.to_str() ?? "", n)
+}

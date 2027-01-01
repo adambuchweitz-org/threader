@@ -1,0 +1,249 @@
+namespace threader
+
+priv fn raster_rounded_sdf(px: f64, py: f64, l: f64, t: f64, w: f64, h: f64, radius: f64) -> f64 {
+    let r = std.f64.min(radius, std.f64.min(w, h) / 2.0)
+    let cx = l + w / 2.0
+    let cy = t + h / 2.0
+    let qx = std.f64.abs(px - cx) - (w / 2.0 - r)
+    let qy = std.f64.abs(py - cy) - (h / 2.0 - r)
+    let outside = if qx > 0.0 && qy > 0.0 {
+        std.f64.sqrt(qx * qx + qy * qy)
+    } else if qx > 0.0 {
+        qx
+    } else if qy > 0.0 {
+        qy
+    } else {
+        0.0
+    }
+    let m = if qx > qy { qx } else { qy }
+    let inside = if m < 0.0 { m } else { 0.0 }
+    outside + inside - r
+}
+
+@inline
+priv fn raster_blend_px(mut px: [u8], at: u64, color: Rgb, alpha: f64) {
+    if alpha <= 0.0 { return }
+    if alpha >= 0.999999 {
+        px[at] = color.r
+        px[at + 1] = color.g
+        px[at + 2] = color.b
+        px[at + 3] = 255
+        return
+    }
+    let inv = 1.0 - alpha
+    px[at] = (color.r.to_f64() * alpha + px[at].to_f64() * inv + 0.5).to_u8()
+    px[at + 1] = (color.g.to_f64() * alpha + px[at + 1].to_f64() * inv + 0.5).to_u8()
+    px[at + 2] = (color.b.to_f64() * alpha + px[at + 2].to_f64() * inv + 0.5).to_u8()
+    px[at + 3] = 255
+}
+
+priv fn raster_pixel_span(l: f64, size: f64) -> (i32, i32) {
+    let lo = std.f64.floor(l - 1.0).to_i32()
+    let hi = std.f64.ceil(l + size + 1.0).to_i32()
+    (lo, hi)
+}
+
+/// Blends `color` over pixels `xa..=xb` of the row starting at byte `row`.
+priv fn raster_span(mut px: [u8], row: u64, xa: i32, xb: i32, color: Rgb, alpha: f64) {
+    let x = xa
+    while x <= xb {
+        raster_blend_px(mut px, row + x.to_u64() * 4, color, alpha)
+        x += 1
+    }
+}
+
+/// Fills an antialiased rounded rectangle. Pixels inside `hole` are left alone
+/// where the shape covers them fully: a shadow layer skips what its card will
+/// paint over. Pass an empty `hole` to fill everything.
+priv fn raster_fill_rounded(mut img: image.Image, l: f64, t: f64, w: f64, h: f64, radius: f64, color: Rgb, alpha: u8, hole: Rect) {
+    if w <= 0.0 || h <= 0.0 || alpha == 0 { return }
+    let iw = img.w.to_i32()
+    let ih = img.h.to_i32()
+    let (sx0, sx1) = raster_pixel_span(l, w)
+    let (sy0, sy1) = raster_pixel_span(t, h)
+    let x0 = if sx0 < 0 { 0 } else { sx0 }
+    let y0 = if sy0 < 0 { 0 } else { sy0 }
+    let x1 = if sx1 >= iw { iw - 1 } else { sx1 }
+    let y1 = if sy1 >= ih { ih - 1 } else { sy1 }
+    if x0 > x1 || y0 > y1 { return }
+    let stride = img.w.to_u64() * 4
+    let pixels = img.pixels.view_of_mut()
+    let base_alpha = alpha.to_f64() / 255.0
+    // Only the edges need the distance function: away from them every pixel is
+    // fully covered, which is nearly all of a card.
+    let corner = std.f64.max(std.f64.min(radius, std.f64.min(w, h) / 2.0), 1.0)
+    let y = y0
+    while y <= y1 {
+        let py = y.to_f64() + 0.5
+        let row = y.to_u64() * stride
+        let inset = if py >= t + corner && py <= t + h - corner {
+            1.0
+        } else if py >= t + 1.0 && py <= t + h - 1.0 {
+            corner
+        } else {
+            w
+        }
+        let solid_from = std.num.max(std.f64.ceil(l + inset - 0.5).to_i32(), x0)
+        let solid_to = std.num.min(std.f64.floor(l + w - inset - 0.5).to_i32(), x1)
+        let x = x0
+        while x <= x1 {
+            if x >= solid_from && x <= solid_to {
+                if y >= hole.y && y < hole.y + hole.h && hole.w > 0 {
+                    raster_span(mut pixels, row, solid_from, std.num.min(solid_to, hole.x - 1), color, base_alpha)
+                    raster_span(mut pixels, row, std.num.max(solid_from, hole.x + hole.w), solid_to, color, base_alpha)
+                } else {
+                    raster_span(mut pixels, row, solid_from, solid_to, color, base_alpha)
+                }
+                x = solid_to + 1
+                continue
+            }
+            let cov = std.f64.clamp(0.5 - raster_rounded_sdf(x.to_f64() + 0.5, py, l, t, w, h, radius), 0.0, 1.0)
+            if cov > 0.0 { raster_blend_px(mut pixels, row + x.to_u64() * 4, color, base_alpha * cov) }
+            x += 1
+        }
+        y += 1
+    }
+}
+
+priv fn raster_stroke_rounded(
+    mut img: image.Image,
+    l: f64,
+    t: f64,
+    w: f64,
+    h: f64,
+    radius: f64,
+    thickness: f64,
+    color: Rgb,
+) {
+    if w <= 0.0 || h <= 0.0 || thickness <= 0.0 { return }
+    let half = thickness / 2.0
+    let iw = img.w.to_i32()
+    let ih = img.h.to_i32()
+    let (sx0, sx1) = raster_pixel_span(l, w)
+    let (sy0, sy1) = raster_pixel_span(t, h)
+    let x0 = if sx0 < 0 { 0 } else { sx0 }
+    let y0 = if sy0 < 0 { 0 } else { sy0 }
+    let x1 = if sx1 >= iw { iw - 1 } else { sx1 }
+    let y1 = if sy1 >= ih { ih - 1 } else { sy1 }
+    if x0 > x1 || y0 > y1 { return }
+    let iw64 = img.w.to_u64()
+    let pixels = img.pixels.view_of_mut()
+    let y = y0
+    while y <= y1 {
+        let py = y.to_f64() + 0.5
+        let x = x0
+        while x <= x1 {
+            let px = x.to_f64() + 0.5
+            let d = raster_rounded_sdf(px, py, l, t, w, h, radius)
+            let outer = std.f64.clamp(0.5 - (d - half), 0.0, 1.0)
+            let inner = std.f64.clamp(0.5 - (d + half), 0.0, 1.0)
+            let cov = outer - inner
+            if cov > 0.0 {
+                let at = (y.to_u64() * iw64 + x.to_u64()) * 4
+                raster_blend_px(mut pixels, at, color, cov)
+            }
+            x += 1
+        }
+        y += 1
+    }
+}
+
+priv fn raster_fill_rect(mut img: image.Image, l: f64, t: f64, w: f64, h: f64, color: Rgb, alpha: u8) {
+    if w <= 0.0 || h <= 0.0 || alpha == 0 { return }
+    let r = l + w
+    let b = t + h
+    let x0 = std.f64.floor(l).to_i32()
+    let y0 = std.f64.floor(t).to_i32()
+    let x1 = std.f64.ceil(r).to_i32() - 1
+    let y1 = std.f64.ceil(b).to_i32() - 1
+    let iw = img.w.to_i32()
+    let ih = img.h.to_i32()
+    let cx0 = if x0 < 0 { 0 } else { x0 }
+    let cy0 = if y0 < 0 { 0 } else { y0 }
+    let cx1 = if x1 >= iw { iw - 1 } else { x1 }
+    let cy1 = if y1 >= ih { ih - 1 } else { y1 }
+    if cx0 > cx1 || cy0 > cy1 { return }
+    let iw64 = img.w.to_u64()
+    let pixels = img.pixels.view_of_mut()
+    let base_alpha = alpha.to_f64() / 255.0
+    let y = cy0
+    while y <= cy1 {
+        let py = y.to_f64()
+        let oy = std.f64.min(py + 1.0, b) - std.f64.max(py, t)
+        let vy = if oy < 0.0 { 0.0 } else if oy > 1.0 { 1.0 } else { oy }
+        if vy > 0.0 {
+            let x = cx0
+            while x <= cx1 {
+                let px = x.to_f64()
+                let ox = std.f64.min(px + 1.0, r) - std.f64.max(px, l)
+                let vx = if ox < 0.0 { 0.0 } else if ox > 1.0 { 1.0 } else { ox }
+                let cov = vx * vy
+                if cov > 0.0 {
+                    let at = (y.to_u64() * iw64 + x.to_u64()) * 4
+                    raster_blend_px(mut pixels, at, color, base_alpha * cov)
+                }
+                x += 1
+            }
+        }
+        y += 1
+    }
+}
+
+priv fn raster_blit(
+    mut dst: image.Image,
+    dx: i32,
+    dy: i32,
+    src: image.Image,
+    sx: i32,
+    sy: i32,
+    sw: i32,
+    sh: i32,
+) {
+    let dw = dst.w.to_i32()
+    let dh = dst.h.to_i32()
+    let sw_img = src.w.to_i32()
+    let sh_img = src.h.to_i32()
+    let col0 = 0
+    if dx < 0 { col0 = -dx }
+    if sx + col0 < 0 { col0 = -sx }
+    let col1 = sw
+    if dx + col1 > dw { col1 = dw - dx }
+    if sx + col1 > sw_img { col1 = sw_img - sx }
+    let row0 = 0
+    if dy < 0 { row0 = -dy }
+    if sy + row0 < 0 { row0 = -sy }
+    let row1 = sh
+    if dy + row1 > dh { row1 = dh - dy }
+    if sy + row1 > sh_img { row1 = sh_img - sy }
+    if col0 >= col1 || row0 >= row1 { return }
+    let s_stride = src.w.to_u64()
+    let d_stride = dst.w.to_u64()
+    let src_px = src.pixels.view_of()
+    let dst_px = dst.pixels.view_of_mut()
+    let row = row0
+    while row < row1 {
+        let dst_y = (dy + row).to_u64()
+        let src_y = (sy + row).to_u64()
+        let col = col0
+        while col < col1 {
+            let sa = ((src_y * s_stride) + (sx + col).to_u64()) * 4
+            let da = ((dst_y * d_stride) + (dx + col).to_u64()) * 4
+            let a = src_px[sa + 3]
+            if a == 255 {
+                dst_px[da] = src_px[sa]
+                dst_px[da + 1] = src_px[sa + 1]
+                dst_px[da + 2] = src_px[sa + 2]
+                dst_px[da + 3] = 255
+            } else if a != 0 {
+                let sa_u = a.to_u32()
+                let inv = 255 - sa_u
+                dst_px[da] = ((src_px[sa].to_u32() * sa_u + dst_px[da].to_u32() * inv + 127) / 255).to_u8()
+                dst_px[da + 1] = ((src_px[sa + 1].to_u32() * sa_u + dst_px[da + 1].to_u32() * inv + 127) / 255).to_u8()
+                dst_px[da + 2] = ((src_px[sa + 2].to_u32() * sa_u + dst_px[da + 2].to_u32() * inv + 127) / 255).to_u8()
+                dst_px[da + 3] = 255
+            }
+            col += 1
+        }
+        row += 1
+    }
+}

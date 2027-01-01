@@ -1,0 +1,76 @@
+namespace threader
+
+/// The English catalog, keyed by the source text itself.
+pub const CATALOG_EN: str = r#"{
+  "%1 selected": "%1 selected",
+  "%Ln lines": {
+    "one": "%Ln line",
+    "other": "%Ln lines"
+  },
+  "Auto crop": "Auto crop",
+  "Cannot read %1": "Cannot read %1",
+  "Clear": "Clear",
+  "Click again to remove one.": "Click again to remove one.",
+  "Copy image": "Copy image",
+  "Could not save %1": "Could not save %1",
+  "Hold right-click to inspect": "Hold right-click to inspect",
+  "Image copied": "Image copied",
+  "Merge overlaps": "Merge overlaps",
+  "No images in %1": "No images in %1",
+  "Not enough memory.": "Not enough memory.",
+  "Quit": "Quit",
+  "Recent screenshots": "Recent screenshots",
+  "Redo": "Redo",
+  "Refresh": "Refresh",
+  "Reverse": "Reverse",
+  "Save PNG": "Save PNG",
+  "Saved %1": "Saved %1",
+  "Select fewer or smaller screenshots.": "Select fewer or smaller screenshots.",
+  "Select screenshots in reading order": "Select screenshots in reading order",
+  "Show or hide the shortcuts": "Show or hide the shortcuts",
+  "Undo": "Undo",
+  "Zoom in": "Zoom in",
+  "Zoom out": "Zoom out",
+  "Zoom to fit": "Zoom to fit"
+}
+"#
+
+/// The Danish catalog.
+pub const CATALOG_DA: str = r#"{
+  "%1 selected": "%1 valgt",
+  "%Ln lines": {
+    "one": "%Ln linje",
+    "other": "%Ln linjer"
+  },
+  "Auto crop": "Beskær automatisk",
+  "Cannot read %1": "Kan ikke læse %1",
+  "Clear": "Ryd",
+  "Click again to remove one.": "Klik igen for at fjerne et billede.",
+  "Copy image": "Kopiér billede",
+  "Could not save %1": "Kunne ikke gemme %1",
+  "Hold right-click to inspect": "Hold højre museknap nede for at se billedet",
+  "Image copied": "Billede kopieret",
+  "Merge overlaps": "Flet overlap",
+  "No images in %1": "Ingen billeder i %1",
+  "Not enough memory.": "Ikke nok hukommelse.",
+  "Quit": "Afslut",
+  "Recent screenshots": "Seneste skærmbilleder",
+  "Redo": "Gentag",
+  "Refresh": "Opdater",
+  "Reverse": "Vend rækkefølge",
+  "Save PNG": "Gem PNG",
+  "Saved %1": "Gemte %1",
+  "Select fewer or smaller screenshots.": "Vælg færre eller mindre skærmbilleder.",
+  "Select screenshots in reading order": "Vælg skærmbilleder i læserækkefølge",
+  "Show or hide the shortcuts": "Vis eller skjul genvejene",
+  "Undo": "Fortryd",
+  "Zoom in": "Zoom ind",
+  "Zoom out": "Zoom ud",
+  "Zoom to fit": "Tilpas visning"
+}
+"#
+
+/// Every bundled catalog's language code and JSON text.
+pub fn bundled_catalogs() -> Vec<(str, str)> {
+    [("da", CATALOG_DA), ("en", CATALOG_EN)]
+}

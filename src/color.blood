@@ -1,0 +1,31 @@
+namespace threader
+
+/// An opaque sRGB color, as screenshots and theme files give them.
+@derive(Copy, Eq, Hash)
+pub struct Rgb {
+    pub r: u8
+    pub g: u8
+    pub b: u8
+}
+
+priv fn hex_digit(c: u8) -> Option<u8> {
+    if c >= '0' && c <= '9' { return .Some(c - '0') }
+    if c >= 'a' && c <= 'f' { return .Some(c - 'a' + 10) }
+    if c >= 'A' && c <= 'F' { return .Some(c - 'A' + 10) }
+    .None
+}
+
+priv fn hex_byte(s: str, at: u64) -> Option<u8> {
+    let .Some(hi) = hex_digit(s.byte(at)) else { return .None }
+    let .Some(lo) = hex_digit(s.byte(at + 1)) else { return .None }
+    .Some(hi * 16 + lo)
+}
+
+/// Parses `#rrggbb`.
+pub fn Rgb.from_hex(s: str) -> Option<Rgb> {
+    if s.len() != 7 || s.byte(0) != '#' { return .None }
+    let .Some(r) = hex_byte(s, 1) else { return .None }
+    let .Some(g) = hex_byte(s, 3) else { return .None }
+    let .Some(b) = hex_byte(s, 5) else { return .None }
+    .Some(Rgb { r, g, b })
+}

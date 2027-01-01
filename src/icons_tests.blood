@@ -1,0 +1,174 @@
+namespace threader
+
+priv fn icons_test_channel(img: image.Image, x: u64, y: u64, c: u64) -> u8 {
+    img.pixels[(y * img.w.to_u64() + x) * 4 + c]
+}
+
+priv fn icons_test_alpha(img: image.Image, x: u64, y: u64) -> u8 {
+    icons_test_channel(img, x, y, 3)
+}
+
+priv fn icons_test_count_above(img: image.Image, threshold: u8) -> u64 {
+    let count = 0
+    for i in 0..(img.w.to_u64() * img.h.to_u64()) {
+        if icons_test_alpha(img, i % img.w.to_u64(), i / img.w.to_u64()) > threshold {
+            count += 1
+        }
+    }
+    count
+}
+
+priv fn icons_test_near_opaque(img: image.Image, cx: u64, cy: u64) -> bool {
+    for dy in 0..3 {
+        for dx in 0..3 {
+            let x = cx + dx - 1
+            let y = cy + dy - 1
+            if icons_test_alpha(img, x, y) > 128 { return true }
+        }
+    }
+    false
+}
+
+test "every icon is a distinct drawing" {
+    let icons = Icon.all()
+    assert icons.len() == 13
+    let seen = Set.new<str>()
+    for icon in icons {
+        assert seen.insert(Icon.svg(icon))
+    }
+}
+
+test "every icon renders as a tinted stroke drawing" {
+    let red = Rgb { r: 255, g: 0, b: 0 }
+    for icon in Icon.all() {
+        let .Some(img) = Icon.pixels(icon, red, 40) else {
+            assert false
+            return
+        }
+        assert img.w == 40 && img.h == 40
+        assert img.pixels.len() == 40 * 40 * 4
+        let strong = icons_test_count_above(img, 200)
+        assert strong >= 20
+        assert strong * 100 < 40 * 40 * 60
+        assert icons_test_alpha(img, 0, 0) == 0
+        assert icons_test_alpha(img, 39, 0) == 0
+        assert icons_test_alpha(img, 0, 39) == 0
+        assert icons_test_alpha(img, 39, 39) == 0
+        for y in 0..40 {
+            for x in 0..40 {
+                if icons_test_alpha(img, x, y) > 0 {
+                    assert icons_test_channel(img, x, y, 0) == 255
+                    assert icons_test_channel(img, x, y, 1) == 0
+                    assert icons_test_channel(img, x, y, 2) == 0
+                }
+            }
+        }
+    }
+}
+
+test "zero size renders nothing" {
+    let red = Rgb { r: 255, g: 0, b: 0 }
+    assert Icon.pixels(.Minus, red, 0).is_none()
+    assert logo_pixels("<svg xmlns=\"http://www.w3.org/2000/svg\"/>", 0).is_none()
+}
+
+test "tint changes the rendered color" {
+    let red = Rgb { r: 255, g: 0, b: 0 }
+    let blue = Rgb { r: 0, g: 0, b: 255 }
+    let .Some(a) = Icon.pixels(.Download, red, 40) else { assert false; return }
+    let .Some(b) = Icon.pixels(.Download, blue, 40) else { assert false; return }
+    let found = false
+    for y in 0..40 {
+        for x in 0..40 {
+            if icons_test_alpha(a, x, y) > 200 && icons_test_alpha(b, x, y) > 200 {
+                if icons_test_channel(a, x, y, 0) == 255 && icons_test_channel(a, x, y, 2) == 0
+                    && icons_test_channel(b, x, y, 0) == 0 && icons_test_channel(b, x, y, 2) == 255 {
+                    found = true
+                }
+            }
+        }
+    }
+    assert found
+}
+
+test "a larger size has more opaque pixels" {
+    let tint = Rgb { r: 12, g: 34, b: 56 }
+    let .Some(small) = Icon.pixels(.Refresh, tint, 20) else { assert false; return }
+    let .Some(large) = Icon.pixels(.Refresh, tint, 80) else { assert false; return }
+    assert icons_test_count_above(large, 0) > icons_test_count_above(small, 0)
+}
+
+test "minus draws its stroke on the middle row only" {
+    let .Some(img) = Icon.pixels(.Minus, Rgb { r: 255, g: 0, b: 0 }, 40) else {
+        assert false
+        return
+    }
+    let middle: u64 = 0
+    for x in 0..40 {
+        if icons_test_alpha(img, x, 20) > 200 { middle += 1 }
+    }
+    assert middle >= 20
+    let top_quarter: u64 = 0
+    for y in 0..10 {
+        for x in 0..40 {
+            if icons_test_alpha(img, x, y) > 0 { top_quarter += 1 }
+        }
+    }
+    assert top_quarter == 0
+}
+
+test "plus draws both its middle row and middle column" {
+    let .Some(img) = Icon.pixels(.Plus, Rgb { r: 255, g: 0, b: 0 }, 40) else {
+        assert false
+        return
+    }
+    let row: u64 = 0
+    let column: u64 = 0
+    for i in 0..40 {
+        if icons_test_alpha(img, i, 20) > 200 { row += 1 }
+        if icons_test_alpha(img, 20, i) > 200 { column += 1 }
+    }
+    assert row >= 20
+    assert column >= 20
+}
+
+test "grip vertical draws six separate dots" {
+    let .Some(img) = Icon.pixels(.GripVertical, Rgb { r: 255, g: 0, b: 0 }, 40) else {
+        assert false
+        return
+    }
+    assert icons_test_near_opaque(img, 15, 8)
+    assert icons_test_near_opaque(img, 25, 32)
+    let rows: [u64; 3] = [8, 20, 32]
+    let columns: [u64; 2] = [15, 25]
+    for y in rows {
+        for x in columns {
+            assert icons_test_near_opaque(img, x, y)
+        }
+    }
+    assert icons_test_alpha(img, 20, 20) == 0
+    assert icons_test_alpha(img, 15, 14) == 0
+    assert icons_test_alpha(img, 15, 26) == 0
+    assert icons_test_alpha(img, 20, 8) == 0
+}
+
+test "logo renders non-flat with an opaque center" {
+    provide { std.sys.SystemFs } {
+        let source = std.sys.Fs.read("share/threader.svg")?
+        let .Some(img) = logo_pixels(source, 64) else {
+            assert false
+            return
+        }
+        assert img.w == 64 && img.h == 64
+        assert icons_test_alpha(img, 32, 32) > 200
+        let first = (icons_test_channel(img, 0, 0, 0), icons_test_channel(img, 0, 0, 1), icons_test_channel(img, 0, 0, 2), icons_test_channel(img, 0, 0, 3))
+        let varied = false
+        for y in 0..64 {
+            for x in 0..64 {
+                let pixel = (icons_test_channel(img, x, y, 0), icons_test_channel(img, x, y, 1), icons_test_channel(img, x, y, 2), icons_test_channel(img, x, y, 3))
+                if pixel != first { varied = true }
+            }
+        }
+        assert varied
+    }
+}

@@ -1,0 +1,1160 @@
+namespace threader
+
+priv fn update_test_faces() -> Faces {
+    Faces {
+        regular: ui.FACE_REGULAR
+        medium: ui.FACE_MEDIUM
+        semibold: ui.FACE_SEMIBOLD
+        bold: ui.FACE_BOLD
+        mono: ui.FACE_MONO
+        mono_medium: ui.FACE_MONO
+    }
+}
+
+priv fn update_test_state() -> State needs { std.sys.Fs } {
+    State.new(Look.of(Theme.load("/missing"), true), update_test_faces(), Catalog.load("en"), false, false, "/shots")
+}
+
+priv fn update_test_send(mut s: State, move msg: Msg) -> Vec<ui.Effect<Msg>> {
+    let cmds = ui.Cmds.new<Msg>()
+    update(mut s, move msg, mut cmds)
+    let effects: Vec<ui.Effect<Msg>> = []
+    while cmds.pop() is .Some(effect) {
+        effects.push(move effect)
+    }
+    effects.reverse()
+    effects
+}
+
+priv fn update_test_expect_notice_due(move effects: Vec<ui.Effect<Msg>>, delay_ns: u64, expected_seq: u64) {
+    assert effects.len() == 1u64
+    let .Some(effect) = effects.try_pop() else { assert false; return }
+    match effect {
+        .After { delay_ns: delay, msg } => {
+            assert delay == delay_ns
+            match msg {
+                .NoticeDue { seq } => assert seq == expected_seq,
+                _ => { assert false }
+            }
+        }
+        _ => { assert false }
+    }
+}
+
+priv fn update_test_image(w: u32, h: u32) -> image.Image {
+    image.Image { w, h, pixels: Vec.filled(w.to_u64() * h.to_u64() * 4, 255u8) }
+}
+
+priv fn update_test_images(count: u64) -> Vec<image.Image> {
+    let images: Vec<image.Image> = []
+    let i = 0u64
+    while i < count {
+        images.push(update_test_image(2u32, 2u32))
+        i += 1
+    }
+    images
+}
+
+priv fn update_test_id(n: u32) -> ui.ImageId {
+    match ui.ExternalSlot.new(n) {
+        .Some(slot) => ui.ImageId.external(slot),
+        .None => ui.ImageId.none(),
+    }
+}
+
+priv fn update_test_picture(n: u32) -> Picture {
+    Picture { id: update_test_id(n), w: 2u32, h: 2u32 }
+}
+
+priv fn update_test_pictures(ids: [u32]) -> Vec<Picture> {
+    let pictures: Vec<Picture> = []
+    for id in ids {
+        pictures.push(update_test_picture(id))
+    }
+    pictures
+}
+
+priv fn update_test_paths(paths: [str]) -> Vec<str> {
+    let owned: Vec<str> = []
+    for path in paths {
+        owned.push(path.clone())
+    }
+    owned
+}
+
+priv fn update_test_shots(paths: [str], stamps: [i64]) -> Vec<Shot> {
+    let shots: Vec<Shot> = []
+    for i in 0..paths.len() {
+        shots.push(Shot { path: paths[i].clone(), modified_ms: stamps[i], w: 800u32, h: 600u32 })
+    }
+    shots
+}
+
+priv fn update_test_rows(count: u64, w: i32, h: i32) -> Vec<Rect> {
+    let rows: Vec<Rect> = []
+    let i = 0u64
+    while i < count {
+        rows.push(Rect { x: 0, y: 0, w, h })
+        i += 1
+    }
+    rows
+}
+
+priv fn update_test_thread(paths: [str], options: Options, rows: Vec<Rect>, cards: Vec<Picture>) -> Thread {
+    Thread {
+        paths: update_test_paths(paths)
+        options
+        w: 400u32
+        h: 400u32
+        background: Rgb { r: 255, g: 255, b: 255 }
+        rows: rows.clone()
+        cards: cards.clone()
+    }
+}
+
+priv fn update_test_pick(mut s: State, paths: [str]) {
+    for path in paths {
+        s.selection.toggle(path)
+    }
+}
+
+priv fn update_test_expect_compose(mut s: State, expected_paths: [str], expected_options: Options) {
+    let jobs = std.mem.take(mut s.outbox)
+    assert jobs.len() == 1u64
+    for job in jobs {
+        match job {
+            .Compose { paths, options } => {
+                assert paths.len() == expected_paths.len()
+                for i in 0..expected_paths.len() {
+                    assert paths[i] == expected_paths[i]
+                }
+                assert options == expected_options
+            }
+            _ => { assert false }
+        }
+    }
+}
+
+priv fn update_test_expect_scans(mut s: State, expected: [str]) {
+    let jobs = std.mem.take(mut s.outbox)
+    assert jobs.len() == expected.len()
+    let at = 0u64
+    for job in jobs {
+        match job {
+            .Scan { path } => {
+                assert at < expected.len()
+                assert path == expected[at]
+            }
+            _ => { assert false }
+        }
+        at += 1u64
+    }
+}
+
+priv fn update_test_upload_all(mut s: State, first_id: u32) {
+    let uploads = std.mem.take(mut s.uploads)
+    let id = first_id
+    for upload in move uploads {
+        s.uploaded(move upload.target, update_test_picture(id))
+        id += 1u32
+    }
+}
+
+priv fn update_test_three_card_state() -> State needs { std.sys.Fs } {
+    let s = update_test_state()
+    update_test_pick(mut s, ["/shots/a.png", "/shots/b.png", "/shots/c.png"])
+    s.shots = update_test_shots(
+        ["/shots/a.png", "/shots/b.png", "/shots/c.png"],
+        [1000i64, 2000i64, 3000i64],
+    )
+    s.thread = .Some(update_test_thread(
+        ["/shots/a.png", "/shots/b.png", "/shots/c.png"],
+        s.options,
+        update_test_rows(3u64, 500, 100),
+        update_test_pictures([1u32, 2u32, 3u32]),
+    ))
+    s.pane = Pane { x: 0.0, y: 0.0, w: 800.0, h: 600.0, scroll: 0.0 }
+    s
+}
+
+test "shots queue one scan per new path and skip unchanged files" {
+    provide { std.sys.MemFs } {
+        let s = update_test_state()
+        let effects = update_test_send(mut s, .Shots { shots: update_test_shots(
+            ["/shots/a.png", "/shots/b.png"],
+            [1000i64, 2000i64],
+        ) })
+        assert effects.is_empty()
+        assert s.shots.len() == 2u64
+        assert s.scanned.lookup("/shots/a.png") is .Some(at) && at == 1000i64
+        assert s.scanned.lookup("/shots/b.png") is .Some(at) && at == 2000i64
+        update_test_expect_scans(mut s, ["/shots/a.png", "/shots/b.png"])
+
+        let again = update_test_send(mut s, .Shots { shots: update_test_shots(
+            ["/shots/a.png", "/shots/b.png"],
+            [1000i64, 2000i64],
+        ) })
+        assert again.is_empty()
+        assert s.outbox.is_empty()
+
+        let changed = update_test_send(mut s, .Shots { shots: update_test_shots(
+            ["/shots/a.png", "/shots/b.png"],
+            [1000i64, 2500i64],
+        ) })
+        assert changed.is_empty()
+        update_test_expect_scans(mut s, ["/shots/b.png"])
+        assert s.scanned.lookup("/shots/b.png") is .Some(at) && at == 2500i64
+    }
+}
+
+test "a vanished shot drops its thumbnail into trash and stale replies are ignored" {
+    provide { std.sys.MemFs } {
+        let s = update_test_state()
+        let _ = update_test_send(mut s, .Shots { shots: update_test_shots(
+            ["/shots/a.png", "/shots/b.png"],
+            [1000i64, 2000i64],
+        ) })
+        update_test_expect_scans(mut s, ["/shots/a.png", "/shots/b.png"])
+
+        let _ = update_test_send(mut s, .Reply { reply: .Scanned {
+            path: "/shots/a.png",
+            lines: 4u64,
+            thumb: .Some(update_test_image(2u32, 2u32)),
+        } })
+        let _ = update_test_send(mut s, .Reply { reply: .Scanned {
+            path: "/shots/b.png",
+            lines: 7u64,
+            thumb: .Some(update_test_image(2u32, 2u32)),
+        } })
+        update_test_upload_all(mut s, 10u32)
+        assert s.thumbs.contains("/shots/a.png")
+        assert s.thumbs.contains("/shots/b.png")
+        assert s.lines.lookup("/shots/a.png") is .Some(lines) && lines == 4u64
+        assert s.lines.lookup("/shots/b.png") is .Some(lines) && lines == 7u64
+
+        let _ = update_test_send(mut s, .Shots { shots: update_test_shots(
+            ["/shots/b.png"],
+            [2000i64],
+        ) })
+        assert !s.thumbs.contains("/shots/a.png")
+        assert !s.lines.contains("/shots/a.png")
+        assert !s.scanned.contains("/shots/a.png")
+        assert s.thumbs.contains("/shots/b.png")
+        assert s.trash.len() == 1u64
+        assert s.trash[0] == update_test_id(10u32)
+
+        let _ = update_test_send(mut s, .Reply { reply: .Scanned {
+            path: "/shots/a.png",
+            lines: 9u64,
+            thumb: .Some(update_test_image(2u32, 2u32)),
+        } })
+        assert !s.lines.contains("/shots/a.png")
+        assert s.uploads.is_empty()
+
+        s.uploaded(.Thumb { path: "/shots/a.png" }, update_test_picture(40u32))
+        assert !s.thumbs.contains("/shots/a.png")
+        assert s.trash.len() == 2u64
+        assert s.trash[1] == update_test_id(40u32)
+    }
+}
+
+test "toggle selects a shot and queues exactly one compose" {
+    provide { std.sys.MemFs } {
+        let s = update_test_state()
+        s.shots = update_test_shots(["/shots/a.png", "/shots/b.png"], [1000i64, 2000i64])
+        let effects = update_test_send(mut s, .Toggle { index: 0u64 })
+        assert effects.is_empty()
+        assert s.selection.picked == ["/shots/a.png"]
+        assert s.selection.active is .Some(path) && path == "/shots/a.png"
+        assert s.rendering
+        update_test_expect_compose(mut s, ["/shots/a.png"], Options { crop: true, merge: true })
+    }
+}
+
+test "toggling while a compose runs coalesces into one fresh compose" {
+    provide { std.sys.MemFs } {
+        let s = update_test_state()
+        s.shots = update_test_shots(["/shots/a.png", "/shots/b.png"], [1000i64, 2000i64])
+        let _ = update_test_send(mut s, .Toggle { index: 0u64 })
+        update_test_expect_compose(mut s, ["/shots/a.png"], Options { crop: true, merge: true })
+
+        let effects = update_test_send(mut s, .Toggle { index: 1u64 })
+        assert effects.is_empty()
+        assert s.rendering
+        assert s.outbox.is_empty()
+        assert s.selection.picked == ["/shots/a.png", "/shots/b.png"]
+
+        let stale = update_test_send(mut s, .Reply { reply: .Composed {
+            paths: update_test_paths(["/shots/a.png"]),
+            options: Options { crop: true, merge: true },
+            composed: .Some(Composed {
+                w: 400u32
+                h: 400u32
+                background: Rgb { r: 255, g: 255, b: 255 }
+                rows: update_test_rows(1u64, 300, 200)
+                cards: update_test_images(1u64)
+            }),
+            error: .None,
+        } })
+        assert stale.is_empty()
+        assert s.thread.is_none()
+        assert s.incoming.is_none()
+        assert s.rendering
+        assert s.selection.picked == ["/shots/a.png", "/shots/b.png"]
+        update_test_expect_compose(mut s, ["/shots/a.png", "/shots/b.png"], Options { crop: true, merge: true })
+    }
+}
+
+test "toggling the last card off clears the thread without a job" {
+    provide { std.sys.MemFs } {
+        let s = update_test_state()
+        s.shots = update_test_shots(["/shots/a.png"], [1000i64])
+        update_test_pick(mut s, ["/shots/a.png"])
+        s.thread = .Some(update_test_thread(
+            ["/shots/a.png"],
+            s.options,
+            update_test_rows(1u64, 500, 100),
+            update_test_pictures([9u32]),
+        ))
+        let effects = update_test_send(mut s, .Toggle { index: 0u64 })
+        assert effects.is_empty()
+        assert s.selection.picked.is_empty()
+        assert s.thread.is_none()
+        assert s.outbox.is_empty()
+        assert !s.rendering
+        assert s.trash.len() == 1u64
+        assert s.trash[0] == update_test_id(9u32)
+    }
+}
+
+test "toggle out of range leaves the selection alone" {
+    provide { std.sys.MemFs } {
+        let s = update_test_state()
+        s.shots = update_test_shots(["/shots/a.png"], [1000i64])
+        let one = update_test_send(mut s, .Toggle { index: 1u64 })
+        assert one.is_empty()
+        assert s.selection.picked.is_empty()
+        assert !s.rendering
+        assert s.outbox.is_empty()
+        s.shots = []
+        let zero = update_test_send(mut s, .Toggle { index: 0u64 })
+        assert zero.is_empty()
+        assert s.selection.picked.is_empty()
+        assert !s.rendering
+        assert s.outbox.is_empty()
+    }
+}
+
+test "move reorders the selection, outlines the moved card, and queues a compose" {
+    provide { std.sys.MemFs } {
+        let s = update_test_state()
+        s.shots = update_test_shots(
+            ["/shots/a.png", "/shots/b.png", "/shots/c.png"],
+            [1000i64, 2000i64, 3000i64],
+        )
+        update_test_pick(mut s, ["/shots/a.png", "/shots/b.png", "/shots/c.png"])
+        let effects = update_test_send(mut s, .Move { index: 0u64, delta: 1i64 })
+        assert effects.is_empty()
+        assert s.selection.picked == ["/shots/b.png", "/shots/a.png", "/shots/c.png"]
+        assert s.selection.active is .Some(path) && path == "/shots/a.png"
+        assert s.selection.active_index() is .Some(index) && index == 1u64
+        assert s.rendering
+        update_test_expect_compose(
+            mut s,
+            ["/shots/b.png", "/shots/a.png", "/shots/c.png"],
+            Options { crop: true, merge: true },
+        )
+    }
+}
+
+test "move at an edge or with zero is a no-op" {
+    provide { std.sys.MemFs } {
+        let s = update_test_state()
+        s.shots = update_test_shots(
+            ["/shots/a.png", "/shots/b.png", "/shots/c.png"],
+            [1000i64, 2000i64, 3000i64],
+        )
+        update_test_pick(mut s, ["/shots/a.png", "/shots/b.png", "/shots/c.png"])
+        for (index, delta) in [(0u64, -1i64), (2u64, 1i64), (0u64, 0i64), (3u64, -1i64)] {
+            let effects = update_test_send(mut s, .Move { index, delta })
+            assert effects.is_empty()
+            assert s.selection.picked == ["/shots/a.png", "/shots/b.png", "/shots/c.png"]
+            assert s.selection.active_index() is .Some(at) && at == 2u64
+            assert !s.rendering
+            assert s.outbox.is_empty()
+        }
+    }
+}
+
+test "reverse reverses the selection and queues a compose" {
+    provide { std.sys.MemFs } {
+        let s = update_test_state()
+        s.shots = update_test_shots(
+            ["/shots/a.png", "/shots/b.png", "/shots/c.png"],
+            [1000i64, 2000i64, 3000i64],
+        )
+        update_test_pick(mut s, ["/shots/a.png", "/shots/b.png", "/shots/c.png"])
+        let effects = update_test_send(mut s, .Reverse)
+        assert effects.is_empty()
+        assert s.selection.picked == ["/shots/c.png", "/shots/b.png", "/shots/a.png"]
+        assert s.selection.active_index() is .Some(index) && index == 0u64
+        assert s.rendering
+        update_test_expect_compose(
+            mut s,
+            ["/shots/c.png", "/shots/b.png", "/shots/a.png"],
+            Options { crop: true, merge: true },
+        )
+    }
+}
+
+test "reverse does nothing with fewer than two cards" {
+    provide { std.sys.MemFs } {
+        let s = update_test_state()
+        s.shots = update_test_shots(["/shots/a.png"], [1000i64])
+        update_test_pick(mut s, ["/shots/a.png"])
+        let effects = update_test_send(mut s, .Reverse)
+        assert effects.is_empty()
+        assert s.selection.picked == ["/shots/a.png"]
+        assert !s.rendering
+        assert s.outbox.is_empty()
+    }
+}
+
+test "clear empties the selection, drops the thread, and trashes its cards" {
+    provide { std.sys.MemFs } {
+        let s = update_test_state()
+        s.shots = update_test_shots(["/shots/a.png", "/shots/b.png"], [1000i64, 2000i64])
+        update_test_pick(mut s, ["/shots/a.png", "/shots/b.png"])
+        s.thread = .Some(update_test_thread(
+            ["/shots/a.png", "/shots/b.png"],
+            s.options,
+            update_test_rows(2u64, 500, 100),
+            update_test_pictures([9u32, 10u32]),
+        ))
+        let effects = update_test_send(mut s, .Clear)
+        assert effects.is_empty()
+        assert s.selection.picked.is_empty()
+        assert s.selection.active.is_none()
+        assert s.thread.is_none()
+        assert !s.rendering
+        assert s.outbox.is_empty()
+        assert s.trash.len() == 2u64
+        assert s.trash[0] == update_test_id(9u32)
+        assert s.trash[1] == update_test_id(10u32)
+    }
+}
+
+test "clear with an empty selection is a no-op" {
+    provide { std.sys.MemFs } {
+        let s = update_test_state()
+        let effects = update_test_send(mut s, .Clear)
+        assert effects.is_empty()
+        assert s.selection.picked.is_empty()
+        assert !s.selection.can_undo()
+        assert s.outbox.is_empty()
+    }
+}
+
+test "undo restores the previous selection and queues a compose" {
+    provide { std.sys.MemFs } {
+        let s = update_test_state()
+        s.shots = update_test_shots(["/shots/a.png", "/shots/b.png"], [1000i64, 2000i64])
+        update_test_pick(mut s, ["/shots/a.png", "/shots/b.png"])
+        let effects = update_test_send(mut s, .Undo)
+        assert effects.is_empty()
+        assert s.selection.picked == ["/shots/a.png"]
+        assert s.selection.active_index() is .Some(index) && index == 0u64
+        assert s.rendering
+        update_test_expect_compose(mut s, ["/shots/a.png"], Options { crop: true, merge: true })
+    }
+}
+
+test "redo restores the undone selection and queues a compose" {
+    provide { std.sys.MemFs } {
+        let s = update_test_state()
+        s.shots = update_test_shots(["/shots/a.png"], [1000i64])
+        update_test_pick(mut s, ["/shots/a.png"])
+        s.selection.undo()
+        assert s.selection.picked.is_empty()
+        assert s.selection.can_redo()
+        let effects = update_test_send(mut s, .Redo)
+        assert effects.is_empty()
+        assert s.selection.picked == ["/shots/a.png"]
+        assert s.selection.active_index() is .Some(index) && index == 0u64
+        assert s.rendering
+        update_test_expect_compose(mut s, ["/shots/a.png"], Options { crop: true, merge: true })
+    }
+}
+
+test "undo and redo with no history are no-ops" {
+    provide { std.sys.MemFs } {
+        let s = update_test_state()
+        let undo = update_test_send(mut s, .Undo)
+        let redo = update_test_send(mut s, .Redo)
+        assert undo.is_empty()
+        assert redo.is_empty()
+        assert s.selection.picked.is_empty()
+        assert !s.rendering
+        assert s.outbox.is_empty()
+    }
+}
+
+test "undo to an empty selection clears the thread without a job" {
+    provide { std.sys.MemFs } {
+        let s = update_test_state()
+        s.shots = update_test_shots(["/shots/a.png"], [1000i64])
+        update_test_pick(mut s, ["/shots/a.png"])
+        s.thread = .Some(update_test_thread(
+            ["/shots/a.png"],
+            s.options,
+            update_test_rows(1u64, 500, 100),
+            update_test_pictures([9u32]),
+        ))
+        let effects = update_test_send(mut s, .Undo)
+        assert effects.is_empty()
+        assert s.selection.picked.is_empty()
+        assert s.thread.is_none()
+        assert !s.rendering
+        assert s.outbox.is_empty()
+        assert s.trash.len() == 1u64
+        assert s.trash[0] == update_test_id(9u32)
+    }
+}
+
+test "flip crop flips the option and recomposes the selection" {
+    provide { std.sys.MemFs } {
+        let s = update_test_state()
+        s.shots = update_test_shots(["/shots/a.png"], [1000i64])
+        update_test_pick(mut s, ["/shots/a.png"])
+        let effects = update_test_send(mut s, .FlipCrop)
+        assert effects.is_empty()
+        assert s.options == Options { crop: false, merge: true }
+        assert s.rendering
+        update_test_expect_compose(mut s, ["/shots/a.png"], Options { crop: false, merge: true })
+    }
+}
+
+test "flip merge flips the option and recomposes the selection" {
+    provide { std.sys.MemFs } {
+        let s = update_test_state()
+        s.shots = update_test_shots(["/shots/a.png"], [1000i64])
+        update_test_pick(mut s, ["/shots/a.png"])
+        let effects = update_test_send(mut s, .FlipMerge)
+        assert effects.is_empty()
+        assert s.options == Options { crop: true, merge: false }
+        assert s.rendering
+        update_test_expect_compose(mut s, ["/shots/a.png"], Options { crop: true, merge: false })
+    }
+}
+
+test "flip crop and merge flip the option without a compose when nothing is selected" {
+    provide { std.sys.MemFs } {
+        let s = update_test_state()
+        let crop = update_test_send(mut s, .FlipCrop)
+        assert crop.is_empty()
+        assert s.options == Options { crop: false, merge: true }
+        assert !s.rendering
+        assert s.outbox.is_empty()
+        let merge = update_test_send(mut s, .FlipMerge)
+        assert merge.is_empty()
+        assert s.options == Options { crop: false, merge: false }
+        assert !s.rendering
+        assert s.outbox.is_empty()
+    }
+}
+
+test "copy and save queue jobs only when the thread is showing and idle" {
+    provide { std.sys.MemFs } {
+        let s = update_test_state()
+        s.shots = update_test_shots(["/shots/a.png"], [1000i64])
+        update_test_pick(mut s, ["/shots/a.png"])
+        s.thread = .Some(update_test_thread(
+            ["/shots/a.png"],
+            s.options,
+            update_test_rows(1u64, 500, 100),
+            update_test_pictures([1u32]),
+        ))
+        let copy_effects = update_test_send(mut s, .Copy)
+        assert copy_effects.is_empty()
+        let copied = std.mem.take(mut s.outbox)
+        assert copied.len() == 1u64
+        for job in copied {
+            match job {
+                .Copy { index, accent } => {
+                    assert index is .Some(i) && i == 0u64
+                    assert accent == s.look.accent
+                }
+                _ => { assert false }
+            }
+        }
+        assert !s.saving && !s.rendering
+
+        let save_effects = update_test_send(mut s, .Save)
+        assert save_effects.is_empty()
+        assert s.saving
+        let saved = std.mem.take(mut s.outbox)
+        assert saved.len() == 1u64
+        for job in saved {
+            match job {
+                .Save { index, accent } => {
+                    assert index is .Some(i) && i == 0u64
+                    assert accent == s.look.accent
+                }
+                _ => { assert false }
+            }
+        }
+
+        let _ = update_test_send(mut s, .Copy)
+        let _ = update_test_send(mut s, .Save)
+        assert s.outbox.is_empty()
+        assert s.saving
+    }
+}
+
+test "copy and save are ignored without a thread or while busy" {
+    provide { std.sys.MemFs } {
+        let no_thread = update_test_state()
+        update_test_pick(mut no_thread, ["/shots/a.png"])
+        let copy_none = update_test_send(mut no_thread, .Copy)
+        let save_none = update_test_send(mut no_thread, .Save)
+        assert copy_none.is_empty() && save_none.is_empty()
+        assert no_thread.outbox.is_empty()
+        assert !no_thread.saving
+
+        let rendering = update_test_state()
+        update_test_pick(mut rendering, ["/shots/a.png"])
+        rendering.thread = .Some(update_test_thread(
+            ["/shots/a.png"],
+            rendering.options,
+            update_test_rows(1u64, 500, 100),
+            update_test_pictures([1u32]),
+        ))
+        rendering.rendering = true
+        let _ = update_test_send(mut rendering, .Copy)
+        let _ = update_test_send(mut rendering, .Save)
+        assert rendering.outbox.is_empty()
+        assert !rendering.saving
+
+        let dragging = update_test_state()
+        update_test_pick(mut dragging, ["/shots/a.png"])
+        dragging.thread = .Some(update_test_thread(
+            ["/shots/a.png"],
+            dragging.options,
+            update_test_rows(1u64, 500, 100),
+            update_test_pictures([1u32]),
+        ))
+        dragging.drag = .Some(Drag {
+            grabbed: 0u64
+            destination: 0u64
+            origin_x: 0.0
+            origin_y: 0.0
+            pointer_x: 0.0
+            pointer_y: 0.0
+            scroll_start: 0.0
+            settling: false
+        })
+        let _ = update_test_send(mut dragging, .Copy)
+        let _ = update_test_send(mut dragging, .Save)
+        assert dragging.outbox.is_empty()
+        assert !dragging.saving
+    }
+}
+
+test "composed success swaps the thread in only after every card is uploaded" {
+    provide { std.sys.MemFs } {
+        let s = update_test_state()
+        s.shots = update_test_shots(["/shots/a.png", "/shots/b.png"], [1000i64, 2000i64])
+        update_test_pick(mut s, ["/shots/a.png", "/shots/b.png"])
+        s.thread = .Some(update_test_thread(
+            ["/shots/old.png"],
+            s.options,
+            update_test_rows(1u64, 500, 100),
+            update_test_pictures([7u32]),
+        ))
+        s.rendering = true
+
+        let reply_effects = update_test_send(mut s, .Reply { reply: .Composed {
+            paths: update_test_paths(["/shots/a.png", "/shots/b.png"]),
+            options: s.options,
+            composed: .Some(Composed {
+                w: 600u32
+                h: 700u32
+                background: Rgb { r: 255, g: 255, b: 255 }
+                rows: update_test_rows(2u64, 500, 200)
+                cards: update_test_images(2u64)
+            }),
+            error: .None,
+        } })
+        assert reply_effects.is_empty()
+        assert !s.rendering
+        assert s.thread is .Some(old) && old.paths == ["/shots/old.png"]
+        assert s.incoming is .Some(incoming) && incoming.rows.len() == 2u64 && incoming.cards.is_empty()
+        assert s.trash.is_empty()
+
+        let uploads = std.mem.take(mut s.uploads)
+        assert uploads.len() == 2u64
+        let expected_index = 0u64
+        for upload in move uploads {
+            match upload.target {
+                .Card { index } => assert index == expected_index,
+                _ => { assert false }
+            }
+            expected_index += 1u64
+        }
+
+        s.uploaded(.Card { index: 0u64 }, update_test_picture(20u32))
+        assert s.thread is .Some(old) && old.paths == ["/shots/old.png"]
+        assert s.incoming is .Some(incoming) && incoming.cards.len() == 1u64
+        assert s.trash.is_empty()
+
+        s.uploaded(.Card { index: 1u64 }, update_test_picture(21u32))
+        assert s.incoming.is_none()
+        assert s.thread is .Some(thread) && thread.paths == ["/shots/a.png", "/shots/b.png"]
+        assert s.thread is .Some(thread) && thread.cards.len() == 2u64
+        assert s.thread is .Some(thread) && thread.cards[0].id == update_test_id(20u32)
+        assert s.thread is .Some(thread) && thread.cards[1].id == update_test_id(21u32)
+        assert s.trash.len() == 1u64
+        assert s.trash[0] == update_test_id(7u32)
+    }
+}
+
+test "composed failure TooLarge shows its notice and leaves no thread" {
+    provide { std.sys.MemFs } {
+        let s = update_test_state()
+        update_test_pick(mut s, ["/shots/a.png"])
+        s.thread = .Some(update_test_thread(
+            ["/shots/old.png"],
+            s.options,
+            update_test_rows(1u64, 500, 100),
+            update_test_pictures([7u32]),
+        ))
+        s.rendering = true
+        let effects = update_test_send(mut s, .Reply { reply: .Composed {
+            paths: update_test_paths(["/shots/a.png"]),
+            options: s.options,
+            composed: .None,
+            error: .Some(ComposeError.TooLarge),
+        } })
+        assert !s.rendering
+        assert s.thread.is_none()
+        assert s.incoming.is_none()
+        assert s.notice == "Select fewer or smaller screenshots."
+        assert s.notice_seq == 1u64
+        assert s.trash.len() == 1u64
+        assert s.trash[0] == update_test_id(7u32)
+        update_test_expect_notice_due(effects, 4_000_000_000u64, 1u64)
+    }
+}
+
+test "composed failure Unreadable names the shot and leaves no thread" {
+    provide { std.sys.MemFs } {
+        let s = update_test_state()
+        update_test_pick(mut s, ["/shots/bad.png"])
+        s.rendering = true
+        let effects = update_test_send(mut s, .Reply { reply: .Composed {
+            paths: update_test_paths(["/shots/bad.png"]),
+            options: s.options,
+            composed: .None,
+            error: .Some(ComposeError.Unreadable { name: "bad.png" }),
+        } })
+        assert !s.rendering
+        assert s.thread.is_none()
+        assert s.notice == "Cannot read bad.png"
+        assert s.notice_seq == 1u64
+        update_test_expect_notice_due(effects, 4_000_000_000u64, 1u64)
+    }
+}
+
+test "saved reply clears saving and shows the saved or failed notice" {
+    provide { std.sys.MemFs } {
+        let s = update_test_state()
+        s.saving = true
+        let effects = update_test_send(mut s, .Reply { reply: .Saved {
+            path: "/tmp/Thread.png",
+            ok: true,
+        } })
+        assert !s.saving
+        assert s.notice == "Saved /tmp/Thread.png"
+        assert s.notice_seq == 1u64
+        update_test_expect_notice_due(effects, 4_000_000_000u64, 1u64)
+
+        let failed = update_test_state()
+        failed.saving = true
+        let fail_effects = update_test_send(mut failed, .Reply { reply: .Saved {
+            path: "/tmp/Thread.png",
+            ok: false,
+        } })
+        assert !failed.saving
+        assert failed.notice == "Could not save /tmp/Thread.png"
+        assert failed.notice_seq == 1u64
+        update_test_expect_notice_due(fail_effects, 4_000_000_000u64, 1u64)
+    }
+}
+
+test "copied reply shows a notice only when it succeeded" {
+    provide { std.sys.MemFs } {
+        let s = update_test_state()
+        let effects = update_test_send(mut s, .Copied { ok: true })
+        assert s.notice == "Image copied"
+        assert s.notice_seq == 1u64
+        update_test_expect_notice_due(effects, 4_000_000_000u64, 1u64)
+
+        let failed = update_test_state()
+        let fail_effects = update_test_send(mut failed, .Copied { ok: false })
+        assert failed.notice == ""
+        assert failed.notice_seq == 0u64
+        assert fail_effects.is_empty()
+    }
+}
+
+test "notice due hides the notice only for the current sequence" {
+    provide { std.sys.MemFs } {
+        let s = update_test_state()
+        let _ = update_test_send(mut s, .Copied { ok: true })
+        assert s.notice == "Image copied"
+        assert s.notice_seq == 1u64
+
+        let old_effects = update_test_send(mut s, .NoticeDue { seq: 0u64 })
+        assert old_effects.is_empty()
+        assert s.notice == "Image copied"
+
+        let current_effects = update_test_send(mut s, .NoticeDue { seq: 1u64 })
+        assert current_effects.is_empty()
+        assert s.notice == ""
+
+        let _ = update_test_send(mut s, .Copied { ok: true })
+        assert s.notice == "Image copied"
+        assert s.notice_seq == 2u64
+        let _ = update_test_send(mut s, .NoticeDue { seq: 1u64 })
+        assert s.notice == "Image copied"
+        let _ = update_test_send(mut s, .NoticeDue { seq: 2u64 })
+        assert s.notice == ""
+    }
+}
+
+test "zoom is ignored without a thread" {
+    provide { std.sys.MemFs } {
+        let s = update_test_state()
+        s.zoom = 0.75
+        let effects = update_test_send(mut s, .Zoom { factor: 2.0 })
+        assert effects.is_empty()
+        assert s.zoom == 0.75
+        assert s.scroll_to.is_none()
+        assert s.outbox.is_empty()
+    }
+}
+
+test "zoom multiplies, clamps to the pane limit and the lower bound, and fit resets" {
+    provide { std.sys.MemFs } {
+        let s = update_test_state()
+        s.thread = .Some(update_test_thread(
+            ["/shots/a.png", "/shots/b.png"],
+            s.options,
+            update_test_rows(2u64, 500, 100),
+            update_test_pictures([1u32, 2u32]),
+        ))
+        s.pane = Pane { x: 0.0, y: 0.0, w: 880.0, h: 600.0, scroll: 0.0 }
+        assert std.f64.abs(s.preview().ratio - 1.0) < 1e-9
+        let widest = s.widest(s.pane.w)
+        assert std.f64.abs(widest - 1.4) < 1e-9
+
+        let _ = update_test_send(mut s, .Zoom { factor: 1.25 })
+        assert std.f64.abs(s.zoom - 1.25) < 1e-9
+        assert s.zoom <= widest
+
+        let _ = update_test_send(mut s, .Zoom { factor: 1.25 })
+        assert std.f64.abs(s.zoom - widest) < 1e-9
+        assert s.zoom <= widest
+
+        let _ = update_test_send(mut s, .Zoom { factor: 0.001 })
+        assert std.f64.abs(s.zoom - 0.01) < 1e-9
+        assert s.zoom >= 0.01
+
+        let _ = update_test_send(mut s, .Zoom { factor: 0.0 })
+        assert s.zoom == 0.0
+    }
+}
+
+test "help toggles and close help closes it" {
+    provide { std.sys.MemFs } {
+        let s = update_test_state()
+        let _ = update_test_send(mut s, .Help)
+        assert s.help
+        let _ = update_test_send(mut s, .Help)
+        assert !s.help
+        let _ = update_test_send(mut s, .Help)
+        assert s.help
+        let _ = update_test_send(mut s, .CloseHelp)
+        assert !s.help
+        let _ = update_test_send(mut s, .CloseHelp)
+        assert !s.help
+    }
+}
+
+test "escape closes help first and otherwise cancels a press and drag" {
+    provide { std.sys.MemFs } {
+        let s = update_test_state()
+        s.help = true
+        s.press = .Some(Press { index: 0u64, x: 1.0, y: 2.0, scroll: 0.0 })
+        s.drag = .Some(Drag {
+            grabbed: 0u64
+            destination: 0u64
+            origin_x: 1.0
+            origin_y: 2.0
+            pointer_x: 1.0
+            pointer_y: 2.0
+            scroll_start: 0.0
+            settling: false
+        })
+        let _ = update_test_send(mut s, .Escape)
+        assert !s.help
+        assert s.press.is_some()
+        assert s.drag.is_some()
+
+        let _ = update_test_send(mut s, .Escape)
+        assert s.press.is_none()
+        assert s.drag.is_none()
+        assert !s.settling
+
+        let clean = update_test_state()
+        let effects = update_test_send(mut clean, .Escape)
+        assert effects.is_empty()
+        assert clean.press.is_none()
+        assert clean.drag.is_none()
+    }
+}
+
+test "quit requests a quit effect without changing state" {
+    provide { std.sys.MemFs } {
+        let s = update_test_state()
+        update_test_pick(mut s, ["/shots/a.png"])
+        s.notice = "keep"
+        let effects = update_test_send(mut s, .Quit)
+        assert s.notice == "keep"
+        assert s.selection.picked == ["/shots/a.png"]
+        assert s.outbox.is_empty()
+        assert effects.len() == 1u64
+        let .Some(effect) = effects.try_pop() else { assert false; return }
+        match effect {
+            .Quit => {}
+            _ => { assert false }
+        }
+        assert effects.is_empty()
+    }
+}
+
+test "inspect queues a job, shows a matching picture, and inspect end trashes it" {
+    provide { std.sys.MemFs } {
+        let s = update_test_state()
+        s.inspected = .Some(update_test_picture(8u32))
+        let effects = update_test_send(mut s, .Inspect { path: "/shots/a.png" })
+        assert effects.is_empty()
+        assert s.inspecting is .Some(path) && path == "/shots/a.png"
+        assert s.inspected.is_none()
+        assert s.trash.len() == 1u64
+        assert s.trash[0] == update_test_id(8u32)
+        let jobs = std.mem.take(mut s.outbox)
+        assert jobs.len() == 1u64
+        for job in jobs {
+            match job {
+                .Inspect { path } => assert path == "/shots/a.png",
+                _ => { assert false }
+            }
+        }
+
+        let reply_effects = update_test_send(mut s, .Reply { reply: .Inspected {
+            path: "/shots/a.png",
+            picture: .Some(update_test_image(2u32, 2u32)),
+        } })
+        assert reply_effects.is_empty()
+        let uploads = std.mem.take(mut s.uploads)
+        assert uploads.len() == 1u64
+        for upload in move uploads {
+            match upload.target {
+                .Inspect { path } => assert path == "/shots/a.png",
+                _ => { assert false }
+            }
+        }
+        s.uploaded(.Inspect { path: "/shots/a.png" }, update_test_picture(30u32))
+        assert s.inspected is .Some(picture) && picture.id == update_test_id(30u32)
+
+        let _ = update_test_send(mut s, .InspectEnd)
+        assert s.inspecting.is_none()
+        assert s.inspected.is_none()
+        assert s.trash.len() == 2u64
+        assert s.trash[1] == update_test_id(30u32)
+    }
+}
+
+test "an inspect reply or upload after inspect end is dropped and trashed" {
+    provide { std.sys.MemFs } {
+        let s = update_test_state()
+        let _ = update_test_send(mut s, .Inspect { path: "/shots/a.png" })
+        let _ = update_test_send(mut s, .InspectEnd)
+        assert s.inspecting.is_none()
+        let _ = update_test_send(mut s, .Reply { reply: .Inspected {
+            path: "/shots/a.png",
+            picture: .Some(update_test_image(2u32, 2u32)),
+        } })
+        assert s.uploads.is_empty()
+        assert s.inspected.is_none()
+
+        let _ = update_test_send(mut s, .Inspect { path: "/shots/a.png" })
+        let _ = update_test_send(mut s, .Reply { reply: .Inspected {
+            path: "/shots/a.png",
+            picture: .Some(update_test_image(2u32, 2u32)),
+        } })
+        assert s.uploads.len() == 1u64
+        let _ = update_test_send(mut s, .InspectEnd)
+        let uploads = std.mem.take(mut s.uploads)
+        assert uploads.len() == 1u64
+        for upload in move uploads {
+            match upload.target {
+                .Inspect { path } => assert path == "/shots/a.png",
+                _ => { assert false }
+            }
+        }
+        s.uploaded(.Inspect { path: "/shots/a.png" }, update_test_picture(31u32))
+        assert s.inspected.is_none()
+        assert s.trash.len() == 1u64
+        assert s.trash[0] == update_test_id(31u32)
+    }
+}
+
+test "drag press, drag, release and settle moves the card and queues a compose" {
+    provide { std.sys.MemFs } {
+        let s = update_test_three_card_state()
+        let preview = s.preview()
+        assert preview.slots.len() == 3u64
+        let x = preview.stack_x + preview.paper_w / 2.0
+        let y = preview.stack_y - s.pane.scroll + preview.slots[0].y + preview.slots[0].h / 2.0
+
+        let _ = update_test_send(mut s, .Press { index: 0u64, x, y })
+        assert s.press is .Some(press) && press.index == 0u64 && press.scroll == s.pane.scroll
+        assert s.selection.active_index() is .Some(index) && index == 0u64
+
+        let _ = update_test_send(mut s, .Drag { x: x + 1.0, y: y + 1.0 })
+        assert s.drag.is_none()
+
+        let dy = preview.slots[2].y + preview.slots[2].h / 2.0
+            - (preview.slots[0].y + preview.slots[0].h) + 10.0
+        let _ = update_test_send(mut s, .Drag { x, y: y + dy })
+        assert s.drag is .Some(drag) && drag.grabbed == 0u64 && drag.destination == 2u64
+
+        let effects = update_test_send(mut s, .Release)
+        assert s.press.is_none()
+        assert s.settling
+        assert s.drag is .Some(drag) && drag.settling
+        assert effects.len() == 1u64
+        let .Some(effect) = effects.try_pop() else { assert false; return }
+        match effect {
+            .After { delay_ns, msg } => {
+                assert delay_ns == 155_000_000u64
+                match msg {
+                    .Settle => {}
+                    _ => { assert false }
+                }
+            }
+            _ => { assert false }
+        }
+
+        let settle_effects = update_test_send(mut s, .Settle)
+        assert settle_effects.is_empty()
+        assert !s.settling
+        assert s.selection.picked == ["/shots/b.png", "/shots/c.png", "/shots/a.png"]
+        assert s.selection.active_index() is .Some(index) && index == 2u64
+        assert s.rendering
+        update_test_expect_compose(
+            mut s,
+            ["/shots/b.png", "/shots/c.png", "/shots/a.png"],
+            Options { crop: true, merge: true },
+        )
+    }
+}
+
+test "drag cancel and escape restore the drag and selection" {
+    provide { std.sys.MemFs } {
+        let cancelled = update_test_three_card_state()
+        let preview = cancelled.preview()
+        let x = preview.stack_x + preview.paper_w / 2.0
+        let y = preview.stack_y - cancelled.pane.scroll + preview.slots[0].y + preview.slots[0].h / 2.0
+        let dy = preview.slots[2].y + preview.slots[2].h / 2.0
+            - (preview.slots[0].y + preview.slots[0].h) + 10.0
+        let _ = update_test_send(mut cancelled, .Press { index: 0u64, x, y })
+        let _ = update_test_send(mut cancelled, .Drag { x, y: y + dy })
+        assert cancelled.drag.is_some()
+        let cancel_effects = update_test_send(mut cancelled, .DragCancel)
+        assert cancel_effects.is_empty()
+        assert cancelled.press.is_none()
+        assert cancelled.drag.is_none()
+        assert !cancelled.settling
+        assert cancelled.selection.picked == ["/shots/a.png", "/shots/b.png", "/shots/c.png"]
+        assert !cancelled.rendering
+        assert cancelled.outbox.is_empty()
+
+        let escaped = update_test_three_card_state()
+        let escaped_preview = escaped.preview()
+        let ex = escaped_preview.stack_x + escaped_preview.paper_w / 2.0
+        let ey = escaped_preview.stack_y - escaped.pane.scroll
+            + escaped_preview.slots[0].y + escaped_preview.slots[0].h / 2.0
+        let edy = escaped_preview.slots[2].y + escaped_preview.slots[2].h / 2.0
+            - (escaped_preview.slots[0].y + escaped_preview.slots[0].h) + 10.0
+        let _ = update_test_send(mut escaped, .Press { index: 0u64, x: ex, y: ey })
+        let _ = update_test_send(mut escaped, .Drag { x: ex, y: ey + edy })
+        assert escaped.drag.is_some()
+        let escape_effects = update_test_send(mut escaped, .Escape)
+        assert escape_effects.is_empty()
+        assert escaped.press.is_none()
+        assert escaped.drag.is_none()
+        assert !escaped.settling
+        assert escaped.selection.picked == ["/shots/a.png", "/shots/b.png", "/shots/c.png"]
+        assert !escaped.rendering
+        assert escaped.outbox.is_empty()
+    }
+}
+
+test "press is ignored while busy or gliding" {
+    provide { std.sys.MemFs } {
+        let rendering = update_test_three_card_state()
+        rendering.rendering = true
+        let _ = update_test_send(mut rendering, .Press { index: 1u64, x: 10.0, y: 10.0 })
+        assert rendering.press.is_none()
+        assert rendering.selection.active_index() is .Some(index) && index == 2u64
+
+        let saving = update_test_three_card_state()
+        saving.saving = true
+        let _ = update_test_send(mut saving, .Press { index: 1u64, x: 10.0, y: 10.0 })
+        assert saving.press.is_none()
+        assert saving.selection.active_index() is .Some(index) && index == 2u64
+
+        let gliding = update_test_three_card_state()
+        gliding.drag = .Some(Drag {
+            grabbed: 0u64
+            destination: 2u64
+            origin_x: 0.0
+            origin_y: 0.0
+            pointer_x: 0.0
+            pointer_y: 100.0
+            scroll_start: 0.0
+            settling: true
+        })
+        gliding.settling = true
+        let _ = update_test_send(mut gliding, .Press { index: 1u64, x: 10.0, y: 10.0 })
+        assert gliding.press.is_none()
+        assert gliding.selection.active_index() is .Some(index) && index == 2u64
+    }
+}
+
+test "looked and spoke update the window state" {
+    provide { std.sys.MemFs } {
+        let s = update_test_state()
+        let look = Look.of(Theme.load("/missing"), false)
+        let _ = update_test_send(mut s, .Looked { look })
+        assert s.look == look
+        let words = Catalog.load("da")
+        let _ = update_test_send(mut s, .Spoke { words, rtl: true })
+        assert s.rtl
+        assert s.words.language() == "da"
+        assert s.outbox.is_empty()
+    }
+}

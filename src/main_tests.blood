@@ -1,0 +1,74 @@
+namespace threader
+
+priv fn main_test_state(shots: u64) -> State needs { std.sys.Fs } {
+    let faces = Faces {
+        regular: ui.FACE_REGULAR
+        medium: ui.FACE_MEDIUM
+        semibold: ui.FACE_SEMIBOLD
+        bold: ui.FACE_BOLD
+        mono: ui.FACE_MONO
+        mono_medium: ui.FACE_MONO
+    }
+    let s = State.new(Look.of(Theme.load("/missing"), true), faces, Catalog.load("en"), false, false, "/shots")
+    for i in 0..shots {
+        s.shots.push(Shot { path: "/shots/$i.png", modified_ms: i.to_i64(), w: 800u32, h: 600u32 })
+    }
+    s
+}
+
+test "staged digit keys pick the shots that exist" {
+    provide { std.sys.MemFs } {
+        let s = main_test_state(2)
+        let .Some(.Toggle { index: first }) = main_key(s, "1") else {
+            assert false
+            return
+        }
+        assert first == 0
+        let .Some(.Toggle { index: second }) = main_key(s, "2") else {
+            assert false
+            return
+        }
+        assert second == 1
+        assert main_key(s, "3") is .None
+        assert main_key(s, "0") is .None
+    }
+}
+
+test "staged zero is the tenth shot" {
+    provide { std.sys.MemFs } {
+        let s = main_test_state(10)
+        let .Some(.Toggle { index }) = main_key(s, "0") else {
+            assert false
+            return
+        }
+        assert index == 9
+    }
+}
+
+test "staged shortcut names map to their messages" {
+    provide { std.sys.MemFs } {
+        let s = main_test_state(1)
+        assert main_key(s, "Space") is .Some(.Copy)
+        assert main_key(s, "Ctrl+C") is .Some(.Copy)
+        assert main_key(s, "Ctrl+S") is .Some(.Save)
+        assert main_key(s, "F5") is .Some(.Refresh)
+        assert main_key(s, "?") is .Some(.Help)
+        assert main_key(s, "Q") is .Some(.Quit)
+        assert main_key(s, "Escape") is .Some(.Escape)
+        assert main_key(s, "Ctrl+0") is .Some(.Zoom { factor: _ })
+        assert main_key(s, "Hyper+X") is .None
+        assert main_key(s, "") is .None
+    }
+}
+
+test "staged undo and redo follow the selection's history" {
+    provide { std.sys.MemFs } {
+        let s = main_test_state(1)
+        assert main_key(s, "Ctrl+Z") is .None
+        assert main_key(s, "Ctrl+Shift+Z") is .None
+        s.selection.toggle("/shots/0.png")
+        assert main_key(s, "Ctrl+Z") is .Some(.Undo)
+        s.selection.undo()
+        assert main_key(s, "Ctrl+Shift+Z") is .Some(.Redo)
+    }
+}

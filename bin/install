@@ -1,0 +1,13 @@
+#!/bin/bash
+set -euo pipefail
+
+# Install the built app under a Linux prefix, for example `bin/install ~/.local`.
+root="$(cd "$(dirname "$0")/.." && pwd)"
+prefix="${1:?usage: bin/install PREFIX}"
+
+install -Dm755 "$root/threader" "$prefix/bin/threader"
+install -Dm644 "$root/share/threader.desktop" "$prefix/share/applications/threader.desktop"
+install -Dm644 "$root/share/threader.svg" "$prefix/share/icons/hicolor/scalable/apps/threader.svg"
+install -Dm644 "$root/share/threader.svg" "$prefix/share/threader/threader.svg"
+install -Dm644 -t "$prefix/share/threader/fonts" "$root"/share/fonts/*.ttf
+install -Dm644 -t "$prefix/share/doc/threader" "$root/LICENSE" "$root/README.md" "$root"/licenses/*

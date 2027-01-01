@@ -1,0 +1,82 @@
+namespace threader
+
+/// Puts a PNG on the system clipboard as an image by handing it to the
+/// platform's own clipboard tool, without waiting for the tool to finish.
+pub fn copy_png(png: [u8]) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    match std.os.target() {
+        .Linux => {
+            let wayland = match std.sys.Env.var("WAYLAND_DISPLAY") {
+                .Some(display) => !display.is_empty(),
+                .None => false,
+            }
+            let (program, args) = linux_clipboard_command(wayland)
+            clipboard_hand(program, args, png)
+        }
+        .MacOs | .Windows => {
+            // Neither system has a tool that reads an image from a pipe, so the
+            // PNG goes through one file that each copy overwrites.
+            let path = std.path.join_in(std.path.host_flavor(), std.sys.temp_dir(), "threader-clipboard.png")
+            std.sys.Fs.write_atomic(path, png) catch {
+                std.sys.IoError { .. } => return false
+            }
+            let (program, args) = file_clipboard_command(std.os.target() is .MacOs, path)
+            clipboard_hand(program, args, [])
+        }
+        .Wasm => false,
+    }
+}
+
+priv fn linux_clipboard_command(wayland: bool) -> (str, Vec<str>) {
+    if wayland {
+        ("wl-copy", ["--type", "image/png"])
+    } else {
+        ("xclip", ["-selection", "clipboard", "-t", "image/png", "-i"])
+    }
+}
+
+priv fn file_clipboard_command(mac: bool, path: str) -> (str, Vec<str>) {
+    if mac {
+        let quoted = path.replace("\\", "\\\\").replace("\"", "\\\"")
+        ("osascript", ["-e", "set the clipboard to (read (POSIX file \"$quoted\") as «class PNGf»)"])
+    } else {
+        let quoted = path.replace("'", "''")
+        let script = "Add-Type -AssemblyName System.Windows.Forms, System.Drawing; $$image = [System.Drawing.Image]::FromFile('$quoted'); [System.Windows.Forms.Clipboard]::SetImage($$image); $$image.Dispose()"
+        ("powershell", ["-NoProfile", "-NonInteractive", "-Command", script])
+    }
+}
+
+/// Starts the tool, feeds it `input` and lets it run on its own.
+priv fn clipboard_hand(program: str, args: Vec<str>, input: [u8]) -> bool needs { std.sys.Process } {
+    let cmd = std.sys.command(program)
+    for arg in args {
+        std.sys.arg(mut cmd, arg)
+    }
+    let options = std.sys.SpawnOptions {
+        stdin: .Pipe,
+        stdout: .Null,
+        stderr: .Null,
+        own_group: false,
+        reset_sigpipe: false,
+        // A fully detached Windows process has no console at all, and
+        // PowerShell exits before running anything without one. Attached, it
+        // gets a hidden console and still outlives this program.
+        detached: !(std.os.target() is .Windows),
+    }
+    let child = std.sys.spawn_io(cmd, options) catch {
+        std.sys.IoError { .. } => return false
+    }
+    child.write_all(input) catch {
+        std.sys.IoError { .. } => {
+            child.abort()
+            return false
+        }
+    }
+    child.close_stdin()
+    match move child.detach() {
+        .Ok(_) => true,
+        .Err(std.sys.IoDetachError { child: returned, .. }) => {
+            returned.abort()
+            false
+        }
+    }
+}

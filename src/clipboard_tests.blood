@@ -1,0 +1,25 @@
+namespace threader
+
+test "linux clipboard commands pipe png bytes on stdin" {
+    let (wayland_program, wayland_args) = linux_clipboard_command(true)
+    assert wayland_program == "wl-copy"
+    assert wayland_args == ["--type", "image/png"]
+    let (x_program, x_args) = linux_clipboard_command(false)
+    assert x_program == "xclip"
+    assert x_args == ["-selection", "clipboard", "-t", "image/png", "-i"]
+}
+
+
+test "mac clipboard command reads the file as png and escapes its path" {
+    let (program, args) = file_clipboard_command(true, "/tmp/a \"b\"/shot.png")
+    assert program == "osascript"
+    assert args == ["-e", "set the clipboard to (read (POSIX file \"/tmp/a \\\"b\\\"/shot.png\") as «class PNGf»)"]
+}
+
+test "windows clipboard command loads the file and doubles quotes in its path" {
+    let (program, args) = file_clipboard_command(false, "C:\\Users\\o'neil\\shot.png")
+    assert program == "powershell"
+    assert args.len() == 4
+    assert args[3].contains("FromFile('C:\\Users\\o''neil\\shot.png')")
+    assert args[3].contains("Clipboard]::SetImage($$image)")
+}

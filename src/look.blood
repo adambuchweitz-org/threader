@@ -1,0 +1,125 @@
+namespace threader
+
+/// The window's colors: the desktop theme's on Linux when it has one, else the
+/// built-in light palette.
+@derive(Copy, Eq)
+pub struct Look {
+    pub themed: bool
+    pub dark: bool
+    pub panel: Rgb
+    pub ink: Rgb
+    pub accent: Rgb
+    pub accent_text: Rgb
+    pub muted: Rgb
+    pub line: Rgb
+    pub disabled_ink: Rgb
+    pub canvas: Rgb
+    pub dots: Rgb
+    pub selected_tile: Rgb
+    pub hovered_tile: Rgb
+    pub included_tile: Rgb
+    pub picked_thumb: Rgb
+    pub idle_thumb: Rgb
+    pub toggle_off: Rgb
+}
+
+/// The preview board's colors, which follow the stitched image's background
+/// instead of the theme once there is an image.
+@derive(Copy, Eq)
+pub struct Board {
+    pub color: Rgb
+    pub dark: bool
+    pub foreground: Rgb
+    pub secondary: Rgb
+    pub dots: Rgb
+}
+
+priv fn look_hex(code: u32) -> Rgb {
+    Rgb { r: (code >> 16).to_u8(), g: ((code >> 8) & 0xff).to_u8(), b: (code & 0xff).to_u8() }
+}
+
+priv fn look_channel(base: u8, over: u8, opacity: f64) -> u8 {
+    std.f64.round(base.to_f64() + (over.to_f64() - base.to_f64()) * opacity).to_u8()
+}
+
+/// `over` laid on `base` at `opacity`, blended in sRGB as the old Qt tint did.
+pub fn Rgb.mix(base: Rgb, over: Rgb, opacity: f64) -> Rgb {
+    Rgb {
+        r: look_channel(base.r, over.r, opacity),
+        g: look_channel(base.g, over.g, opacity),
+        b: look_channel(base.b, over.b, opacity),
+    }
+}
+
+pub fn Look.of(theme: Theme, linux: bool) -> Look {
+    if !(linux && theme.available()) {
+        return Look {
+            themed: false,
+            dark: false,
+            panel: look_hex(0xffffff),
+            ink: look_hex(0x172235),
+            accent: look_hex(0x1962f6),
+            accent_text: look_hex(0xffffff),
+            muted: look_hex(0x586579),
+            line: look_hex(0xdce2ec),
+            disabled_ink: look_hex(0xb1b9c6),
+            canvas: look_hex(0xeef3f9),
+            dots: look_hex(0xcad6e6),
+            selected_tile: look_hex(0xdfebff),
+            hovered_tile: look_hex(0xeaf0fa),
+            included_tile: look_hex(0xf5f7fb),
+            picked_thumb: look_hex(0xdbe7ff),
+            idle_thumb: look_hex(0xf1f4f8),
+            toggle_off: look_hex(0xa0acbe),
+        }
+    }
+    let panel = theme.background()
+    let ink = theme.foreground()
+    let accent = theme.accent()
+    let selected_tile = panel.mix(accent, 0.22)
+    let canvas = panel.mix(ink, 0.055)
+    let disabled_ink = panel.mix(ink, 0.48)
+    Look {
+        themed: true,
+        dark: !theme.light(),
+        panel,
+        ink,
+        accent,
+        accent_text: theme.accent_foreground(),
+        muted: panel.mix(ink, 0.78),
+        line: panel.mix(ink, 0.22),
+        disabled_ink,
+        canvas,
+        dots: panel.mix(ink, 0.22),
+        selected_tile,
+        hovered_tile: panel.mix(ink, 0.10),
+        included_tile: panel.mix(accent, 0.08),
+        picked_thumb: selected_tile,
+        idle_thumb: canvas,
+        toggle_off: disabled_ink,
+    }
+}
+
+/// `background` is the stitched image's canvas color, when there is an image.
+pub fn Look.board(look: Look, background: Option<Rgb>) -> Board {
+    let color = background ?? look.canvas
+    let dark = 11 * color.r.to_u32() + 16 * color.g.to_u32() + 5 * color.b.to_u32() < 16 * 255
+    let foreground = if dark { look_hex(0xf1f4fa) } else { look_hex(0x172235) }
+    Board {
+        color,
+        dark,
+        foreground,
+        secondary: if dark { look_hex(0xb1b9c6) } else { look_hex(0x344260) },
+        dots: if background.is_some() { color.mix(foreground, 0.12) } else { look.dots },
+    }
+}
+
+/// One of the ten stacked shadow layers under a card: its color and opacity.
+/// Near-black boards get a faint glow instead, since a shadow would not show.
+pub fn Board.shadow(board: Board, held: bool) -> (Rgb, f64) {
+    let c = board.color
+    if c.r < 24 && c.g < 24 && c.b < 24 {
+        return (look_hex(0xffffff), if held { 5.0 / 255.0 } else { 3.0 / 255.0 })
+    }
+    (look_hex(0x000000), if held { 0.075 } else if board.dark { 0.055 } else { 0.035 })
+}
